@@ -13,6 +13,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -173,8 +174,105 @@ def _tail_log_lines(n: int = 5) -> list[str]:
         return []
     # 只显示信息量高的行（STATE/CHOICE/FLOOR/ERROR/WARN 等），
     # 排除心跳刷屏
-    picked = [ln for ln in lines[-120:] if 'heartbeat:' not in ln]
+    picked = [ln for ln in lines[-2000:] if 'heartbeat:' not in ln]
     return picked[-n:]
+
+
+_STATE_CN = {
+    'popup': '选 buff', 'summary': '结算画面', 'select': '选人界面',
+    'main': '活动主界面', 'town': '城镇', 'battle': '战斗中',
+    'pause': '暂停菜单', 'fail': '失败结算', 'final_clear': '通关结算',
+    'revive': '勇士复活对话框', 'spinner': '加载转圈', 'restarting': '重启游戏',
+}
+
+
+def _friendly_line(line: str):
+    """Translate one bot log line into a short Chinese message (None = skip)."""
+    m = re.match(r'^\d\d:\d\d:\d\d\s+(\w+)\s+(.*)$', line)
+    if not m:
+        return None
+    lvl, msg = m.group(1), m.group(2)
+    if lvl == 'DEBUG':
+        return None
+    mm = re.search(r'STATE \S+ -> (\S+)\s+floor=(\d+)', msg)
+    if mm:
+        st, fl = mm.group(1), int(mm.group(2))
+        if st == 'battle':
+            return f'开始战斗（第 {fl} 层）'
+        if st == 'popup':
+            return f'选 buff / debuff（第 {fl} 层）'
+        if st == 'summary':
+            return None          # 紧接着会有「第 N 层通关，+X 金币」
+        if st == 'fail':
+            return '这一局失败了（GAME OVER）'
+        if st == 'final_clear':
+            return '通关成功！20 层全部打完'
+        if st == 'town':
+            return '回到城镇'
+        if st == 'main':
+            return '进入活动主界面'
+        if st == 'select':
+            return '进入选人界面'
+        if st == 'revive':
+            return '出现「勇士复活」对话框'
+        if st == 'spinner':
+            return '卡在加载转圈…'
+        return None
+    if 'PAUSE file present' in msg:
+        return '已暂停（点「继续」可恢复）'
+    if 'CHOICE ' in msg:
+        mm = re.search(r'CHOICE (buff|debuff).*-> pick \d+ = (.+)$', msg)
+        if mm:
+            what = 'buff' if mm.group(1) == 'buff' else 'debuff'
+            return f'选了 {what}：{mm.group(2).strip()}'
+    if msg.startswith('FLOOR ') and 'CLEARED' in msg:
+        mm = re.search(r'FLOOR (\d+) CLEARED.*?\+(\d+)', msg)
+        if mm:
+            return f'第 {mm.group(1)} 层通关，+{mm.group(2)} 金币'
+    if msg.startswith('battle finished'):
+        mm = re.search(r'after ([\d.]+)s', msg)
+        if mm:
+            return f'战斗结束（用时 {float(mm.group(1)):.0f} 秒）'
+    if 'starting a new run' in msg:
+        return '在活动主界面点「从头开始」'
+    if 'selecting team' in msg:
+        return '选人：美狄亚 → 艾丽丝 → 亚历山大'
+    if 'team ready' in msg:
+        return '队伍已选好，点「开始」'
+    if 'unfinished run detected' in msg or 'clicking 继续挑战' in msg:
+        return '有未完成的局 → 点「继续挑战」'
+    if msg.startswith('resumed from previous status.json'):
+        mm = re.search(r'floor=(\d+)', msg)
+        return f'断点恢复：第 {mm.group(1)} 层' if mm else '断点恢复上次进度'
+    if 'black screen' in msg:
+        return '画面变黑了 → 自动唤醒屏幕'
+    if 'screen recovered after wake' in msg:
+        return '画面恢复'
+    if 'spinner stuck' in msg or 'force-restarted' in msg:
+        return '卡在加载转圈 → 强退并重启游戏'
+    if 'revive dialog' in msg:
+        return '点了「勇士复活」的确认'
+    if 'revive mark' in msg:
+        return '发现阵亡勇士 → 点复活标记'
+    if 'battle on floor' in msg and 'stuck' in msg:
+        return '战斗卡住了 → 尝试退出'
+    if 'stuck battle exited' in msg:
+        return '已退出卡住的战斗'
+    return None
+
+
+def _friendly_log(n: int = 5) -> list[str]:
+    """Last n human-readable Chinese activity lines from the log file."""
+    raw = _tail_log_lines(600)
+    out: list[str] = []
+    for ln in raw:
+        s = _friendly_line(ln)
+        if not s:
+            continue
+        if out and out[-1] == s:
+            continue          # 折叠连续重复（PAUSE 刷屏等）
+        out.append(s)
+    return out[-n:]
 
 
 # ---------------------------------------------------------------- GUI
@@ -201,9 +299,8 @@ class LauncherApp:
         tk.Label(head, text=APP_VERSION, bg=BG, fg=FAINT,
                  font=('Microsoft YaHei UI', 10)).pack(side='left', padx=(8, 0), pady=(5, 0))
 
-        # ---------------- 运行情况卡片
-        card = tk.Frame(root, bg=CARD, highlightbackground=BORDER,
-                        highlightthickness=1)
+        # ---------------- 运行情况卡片（无边框白卡片，浅蓝底区分）
+        card = tk.Frame(root, bg=CARD)
         card.pack(fill='both', expand=True, padx=18, pady=6)
 
         tk.Label(card, text='运行情况', bg=CARD, fg=MUTED,
@@ -235,12 +332,13 @@ class LauncherApp:
                                      font=('Microsoft YaHei UI', 9))
         self.debuff_label.pack(fill='x', padx=14, pady=(0, 2))
 
-        # 最近日志
-        self.log_box = tk.Text(card, height=7, bg='#fbfcff', fg=MUTED,
-                               font=('Consolas', 9), relief='flat', bd=0,
-                               highlightbackground=BORDER, highlightthickness=1,
-                               state='disabled', wrap='none')
-        self.log_box.pack(fill='both', expand=True, padx=14, pady=(6, 12))
+        # 最近动态（中文）
+        tk.Label(card, text='最近动态', bg=CARD, fg=MUTED,
+                 font=('Microsoft YaHei UI', 10)).pack(anchor='w', padx=14, pady=(8, 0))
+        self.log_box = tk.Text(card, height=7, bg='#f7faff', fg=SOFT,
+                               font=('Microsoft YaHei UI', 9), relief='flat', bd=0,
+                               highlightthickness=0, state='disabled', wrap='word')
+        self.log_box.pack(fill='both', expand=True, padx=14, pady=(4, 12))
 
         # ---------------- 按钮行
         btns = tk.Frame(root, bg=BG)
@@ -357,13 +455,13 @@ class LauncherApp:
             self.debuff_label.configure(text='')
 
         # 日志尾部
-        lines = _tail_log_lines(5)
+        lines = _friendly_log(5)
         sig = tuple(lines)
         if sig != self._last_log_sig:
             self._last_log_sig = sig
             self.log_box.configure(state='normal')
             self.log_box.delete('1.0', 'end')
-            self.log_box.insert('end', '\n'.join(lines) if lines else '（暂无日志）')
+            self.log_box.insert('end', '\n'.join(lines) if lines else '（暂无动态）')
             self.log_box.see('end')
             self.log_box.configure(state='disabled')
 
