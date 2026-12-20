@@ -155,6 +155,19 @@ def _icon_file():
     return None
 
 
+def _icon_png():
+    """Path to the PNG icon (used via wm iconphoto — the only way the
+    Windows 11 taskbar button picks up the custom icon for Tk windows)."""
+    for p in (Path(getattr(sys, '_MEIPASS', BASE)) / 'icon_src.png',
+              BASE / 'icon_src.png'):
+        try:
+            if p.is_file():
+                return p
+        except OSError:
+            pass
+    return None
+
+
 def _tail_log_lines(n: int = 5) -> list[str]:
     status = _read_status()
     path = None
@@ -284,10 +297,15 @@ class LauncherApp:
         root.configure(bg=BG)
         root.geometry('560x600')
         root.minsize(500, 560)
-        ico = _icon_file()
-        if ico:
+        png = _icon_png()
+        if png:
             try:
-                root.iconbitmap(str(ico))
+                # Win11: wm iconphoto is what actually sets BOTH the title-bar
+                # and the taskbar icon for Tk windows (iconbitmap/WM_SETICON
+                # leave the taskbar on the default Tk feather; and mixing
+                # iconbitmap with iconphoto breaks it again).
+                self._icon_photo = tk.PhotoImage(file=str(png))
+                root.iconphoto(True, self._icon_photo)
             except Exception:  # noqa: BLE001
                 pass
 
