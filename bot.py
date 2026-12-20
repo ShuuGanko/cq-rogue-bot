@@ -281,6 +281,7 @@ class Bot:
         self.ignore_select_until = 0.0
         self.revive_tries = 0
         self._revive_confirm_streak = 0
+        self._last_wake_try = 0.0
         self.action_cooldown_until = 0.0
         self.popup_transition_until = 0.0
         self.last_popup_sig = None
@@ -507,6 +508,14 @@ class Bot:
             self.logger.info('ADB ready on %s', self.args.serial)
         except BotError as e:
             self.logger.warning('could not set stayon: %s', e)
+        # MuMu rejects `svc power stayon` (rc=139); use the settings API
+        # instead: never turn the screen off + stay awake while charging.
+        try:
+            self.adb_shell('settings put system screen_off_timeout 2147483647', timeout=10)
+            self.adb_shell('settings put global stay_on_while_plugged_in 7', timeout=10)
+            self.logger.info('screen-off timeout disabled via settings')
+        except BotError as e:
+            self.logger.warning('could not apply screen timeout settings: %s', e)
 
     def _normalize_frame(self, img):
         """Letterbox any device screenshot onto the 1280x720 base frame.
@@ -571,6 +580,10 @@ class Bot:
                 return False
             self.logger.info('PAUSE file present; waiting...')
             self.wait(1.0)
+        if self.unknown_since is not None:
+            # Do not let unknown-timeout elapse during the pause fire right
+            # after resuming: restart the unknown clock.
+            self.unknown_since = time.time()
         return self.running
 
     def _save_frame(self, frame, directory, prefix):
@@ -1677,6 +1690,33 @@ class Bot:
         self.tap(cx, cy, wait=0.4)
         return True
 
+    def _frame_luma(self, frame):
+        """Mean luminance of the frame (0 = pure black)."""
+        try:
+            return float(np.asarray(frame.convert('L')).mean())
+        except Exception:  # noqa: BLE001
+            return 255.0
+
+    def _wake_screen(self):
+        """Wake a black/off screen.  On MuMu a KEYCODE_WAKEUP restores the game picture."""
+        try:
+            self.adb_shell('input keyevent KEYCODE_WAKEUP', timeout=8)
+            self.adb_shell('wm dismiss-keyguard', timeout=8)
+            return True
+        except BotError as e:
+            self.logger.warning('could not wake screen: %s', e)
+            return False
+
+    def _bring_game_to_front(self):
+        try:
+            self.adb_shell(
+                'monkey -p com.nhnent.SKQUEST -c android.intent.category.LAUNCHER 1',
+                timeout=10)
+            return True
+        except BotError as e:
+            self.logger.warning('could not bring game to front: %s', e)
+            return False
+
     def handle_unknown(self, frame, info):
         if time.time() < self.popup_transition_until:
             # Poll faster while the next popup / summary is fading in.
@@ -1685,6 +1725,26 @@ class Bot:
         if self.unknown_since is None:
             self.unknown_since = time.time()
         elapsed = time.time() - self.unknown_since
+        if elapsed > self.args.unknown_timeout:
+            self._save_frame(frame, self.error_dir, 'unknown_screen')
+            raise BotError(f'unrecognized screen for {elapsed:.0f}s')
+        # Black screen (MuMu: the game may stay in the foreground while the
+        # picture is black; a KEYCODE_WAKEUP restores it).  Try to wake it up;
+        # if the game is not in the foreground, bring it back.
+        if self._frame_luma(frame) < 6.0:
+            now = time.time()
+            if now - self._last_wake_try > self.scale(3.0):
+                self._last_wake_try = now
+                self.logger.warning('black screen (luma %.1f); sending KEYCODE_WAKEUP',
+                                    self._frame_luma(frame))
+                self._wake_screen()
+                if self._game_is_foreground() is False:
+                    self.logger.warning('game is not in the foreground; relaunching it')
+                    self._bring_game_to_front()
+                self.wait(0.5)
+            else:
+                self.wait(0.3)
+            return
         if (not self.unknown_tap_start_checked
                 and time.time() < self.post_settlement_window_until
                 and elapsed > self.scale(0.7)):
@@ -1716,9 +1776,6 @@ class Bot:
                             f'第 {self.floor} 层附近未识别画面持续 {elapsed:.0f} 秒。'
                             f'请查看模拟器；脚本会继续等待，若仍无法识别将停止并再次通知。',
                             seconds=15)
-        if elapsed > self.args.unknown_timeout:
-            self._save_frame(frame, self.error_dir, 'unknown_screen')
-            raise BotError(f'unrecognized screen for {elapsed:.0f}s')
         self.wait(0.7)
 
     # -------------------------------------------------------------------- run
@@ -1928,7 +1985,7 @@ def build_parser():
                    help='open the in-game 状态窗口 once, refresh buffs/debuffs in '
                         'status.json and exit (needs the event main screen on screen)')
     p.add_argument('--ocr-timeout', type=float, default=45.0)
-    p.add_argument('--unknown-timeout', type=float, default=60.0)
+    p.add_argument('--unknown-timeout', type=float, default=180.0)
     return p
 
 
