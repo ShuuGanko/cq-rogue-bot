@@ -9,6 +9,7 @@ when it sees something it does not understand it saves a screenshot and stops
 instead of randomly clicking.
 """
 import argparse
+import glob
 import io
 import json
 import logging
@@ -16,6 +17,7 @@ import math
 import os
 import random
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -35,8 +37,14 @@ import buffdata  # noqa: E402
 _real_sleep = time.sleep
 
 REWARDS = [1, 1, 1, 1, 10, 3, 3, 3, 3, 30, 9, 9, 9, 9, 90, 12, 12, 12, 12, 120]
+# Template / coordinate reference frame.  Actual device screenshots of any
+# size / aspect ratio are letterboxed onto this frame before analysis and
+# tap coordinates are mapped back to the device inside tap()/swipe().
+BASE_SIZE = (1280, 720)
 DEFAULT_ADB = r'D:\Program Files\leidian\LDPlayer9\adb.exe'
 DEFAULT_SERIAL = 'emulator-5554'
+# Common emulator adb endpoints tried when `adb devices` is empty.
+ADB_CONNECT_PORTS = (16384, 16416, 16448, 7555, 5555)
 # Base (gear-off) speed.  Pass --game-speed 3 (or 4) when 变速齿轮 is on.
 # All click/detection intervals are divided by this value.
 DEFAULT_GAME_SPEED = 1.0
@@ -91,6 +99,115 @@ class BotError(RuntimeError):
     pass
 
 
+def _iter_adb_candidates():
+    """Yield likely adb.exe paths (env vars, PATH, MuMu, LDPlayer)."""
+    seen = set()
+
+    def emit(path):
+        if not path:
+            return None
+        path = os.path.normpath(path)
+        key = path.lower()
+        if key in seen or not os.path.isfile(path):
+            return None
+        seen.add(key)
+        return path
+
+    for env in ('ANDROID_HOME', 'ANDROID_SDK_ROOT'):
+        root = os.environ.get(env)
+        if root:
+            p = emit(os.path.join(root, 'platform-tools', 'adb.exe'))
+            if p:
+                yield p
+    p = emit(shutil.which('adb'))
+    if p:
+        yield p
+    patterns = (
+        r'Program Files\Netease\MuMu\nx_main\adb.exe',
+        r'Program Files\Netease\MuMu\nx_device\*\shell\adb.exe',
+        r'Program Files\Netease\MuMuPlayer-12.0\shell\adb.exe',
+        r'Program Files\Netease\MuMu Player 12\shell\adb.exe',
+        r'Program Files\Netease\MuMuPlayer\shell\adb.exe',
+        r'Program Files\leidian\LDPlayer9\adb.exe',
+        r'Program Files\leidian\LDPlayer64\adb.exe',
+        r'leidian\LDPlayer9\adb.exe',
+        r'LDPlayer\LDPlayer9\adb.exe',
+    )
+    drives = [f'{c}:' for c in 'CDEFGHIJ' if os.path.exists(f'{c}:\\')]
+    for drv in drives:
+        for pat in patterns:
+            for hit in sorted(glob.glob(os.path.join(drv + '\\', pat))):
+                p = emit(hit)
+                if p:
+                    yield p
+    p = emit(DEFAULT_ADB)        # legacy hard-coded default, last resort
+    if p:
+        yield p
+
+
+def resolve_adb(explicit=None):
+    """Return a runnable adb path: explicit wins, otherwise autodetect."""
+    if explicit:
+        return explicit
+    for cand in _iter_adb_candidates():
+        try:
+            subprocess.run([cand, 'version'], capture_output=True, timeout=10,
+                           creationflags=CREATE_NO_WINDOW)
+            return cand
+        except Exception:  # noqa: BLE001
+            continue
+    return 'adb'
+
+
+def _adb_list_devices(adb):
+    """Return serials of online devices as reported by `adb devices`."""
+    try:
+        r = subprocess.run([adb, 'devices'], capture_output=True, timeout=15,
+                           creationflags=CREATE_NO_WINDOW)
+        out = r.stdout.decode('utf-8', errors='replace')
+    except Exception:  # noqa: BLE001
+        return []
+    devs = []
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == 'device':
+            devs.append(parts[0])
+    return devs
+
+
+def resolve_serial(adb, explicit=None):
+    """Return a connected device serial, auto-detected when not given."""
+    devs = _adb_list_devices(adb)
+    if explicit:
+        if explicit in devs:
+            return explicit
+        if ':' in explicit:          # host:port may just need adb connect
+            try:
+                subprocess.run([adb, 'connect', explicit], capture_output=True,
+                               timeout=15, creationflags=CREATE_NO_WINDOW)
+            except Exception:  # noqa: BLE001
+                pass
+            if explicit in _adb_list_devices(adb):
+                return explicit
+        return explicit              # let check_adb() report the problem
+    if devs:
+        for d in devs:
+            if d.startswith('emulator-'):
+                return d
+        return devs[0]
+    for port in ADB_CONNECT_PORTS:
+        try:
+            subprocess.run([adb, 'connect', f'127.0.0.1:{port}'],
+                           capture_output=True, timeout=15,
+                           creationflags=CREATE_NO_WINDOW)
+        except Exception:  # noqa: BLE001
+            continue
+        devs = _adb_list_devices(adb)
+        if devs:
+            return devs[0]
+    return DEFAULT_SERIAL
+
+
 def normalize_text(s):
     return buffdata.norm(s)
 
@@ -109,6 +226,10 @@ class Bot:
         self.tmp_dir = self.logs_dir / 'tmp'
         for d in (self.logs_dir, self.decisions_dir, self.error_dir, self.tmp_dir):
             d.mkdir(parents=True, exist_ok=True)
+        # Raw device screenshot -> 1280x720 base frame mapping, detected on
+        # the first capture: (scale, offset_x, offset_y, fitted_w, fitted_h).
+        self._screen_size = None
+        self._fit = None
         self.stop_file = self.base / 'STOP'
         self.pause_file = self.base / 'PAUSE'
         self.status_file = self.base / 'status.json'
@@ -287,10 +408,23 @@ class Bot:
         x, y = self._rect_point(rect)
         self.tap(x, y, wait=wait, radius=0)
 
+    def _dev_xy(self, x, y):
+        """Map a 1280x720 base coordinate to a real device coordinate."""
+        if self._fit is None:
+            return int(round(x)), int(round(y))
+        scale, ox, oy, _nw, _nh = self._fit
+        w, h = self._screen_size
+        dx = (x - ox) / scale
+        dy = (y - oy) / scale
+        dx = min(max(dx, 0.0), w - 1.0)
+        dy = min(max(dy, 0.0), h - 1.0)
+        return int(round(dx)), int(round(dy))
+
     def tap(self, x, y, wait=0.0, radius=None):
         jx, jy = self._jitter_xy(x, y, radius)
-        self.adb_shell(f'input tap {jx} {jy}')
-        self.logger.debug('tap %s,%s (jittered to %s,%s)', x, y, jx, jy)
+        dx, dy = self._dev_xy(jx, jy)
+        self.adb_shell(f'input tap {dx} {dy}')
+        self.logger.debug('tap %s,%s (jittered %s,%s -> device %s,%s)', x, y, jx, jy, dx, dy)
         if wait:
             self.wait(wait * self._human_wait_factor())
 
@@ -301,7 +435,9 @@ class Bot:
             y1 += self.rng.randint(-j, j)
             x2 += self.rng.randint(-j, j)
             y2 += self.rng.randint(-j, j)
-        self.adb_shell(f'input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(ms)}')
+        dx1, dy1 = self._dev_xy(x1, y1)
+        dx2, dy2 = self._dev_xy(x2, y2)
+        self.adb_shell(f'input swipe {dx1} {dy1} {dx2} {dy2} {int(ms)}')
         if wait:
             self.wait(wait * self._human_wait_factor())
 
@@ -344,6 +480,34 @@ class Bot:
         except BotError as e:
             self.logger.warning('could not set stayon: %s', e)
 
+    def _normalize_frame(self, img):
+        """Letterbox any device screenshot onto the 1280x720 base frame.
+
+        Everything else in the bot (templates, OCR boxes, tap coordinates)
+        works in base coordinates; tap()/swipe() map them back through
+        self._fit.  16:9 resolutions scale with no padding at all.
+        """
+        w, h = img.size
+        if self._screen_size != (w, h):
+            self._screen_size = (w, h)
+            bw, bh = BASE_SIZE
+            scale = min(bw / w, bh / h)
+            nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+            ox, oy = (bw - nw) // 2, (bh - nh) // 2
+            self._fit = (scale, ox, oy, nw, nh)
+            self.logger.info(
+                'screen %dx%d normalised to %dx%d (scale %.4f, offset %d,%d)',
+                w, h, bw, bh, scale, ox, oy)
+        scale, ox, oy, nw, nh = self._fit
+        if (w, h) == BASE_SIZE:
+            return img
+        resized = img.resize((nw, nh), Image.LANCZOS)
+        if (nw, nh) == BASE_SIZE:
+            return resized
+        canvas = Image.new('RGB', BASE_SIZE, (0, 0, 0))
+        canvas.paste(resized, (ox, oy))
+        return canvas
+
     def capture(self, retries=3):
         last_err = None
         for _ in range(retries):
@@ -352,9 +516,7 @@ class Bot:
                     self.adb_cmd('exec-out', 'screencap', '-p'), timeout=20, binary=True)
                 if rc == 0 and out.startswith(b'\x89PNG'):
                     img = Image.open(io.BytesIO(out)).convert('RGB')
-                    if img.size != (1280, 720):
-                        raise BotError(f'unexpected screen size {img.size}; expected (1280, 720)')
-                    return img
+                    return self._normalize_frame(img)
                 last_err = f'rc={rc} stderr={err.decode("utf-8", errors="replace")[:200]}'
             except Exception as e:  # noqa: BLE001
                 last_err = repr(e)
@@ -828,7 +990,8 @@ class Bot:
         count = max(1, int(count))
         for i in range(count):
             px, py = self._block_point()
-            parts.append(f'input tap {px} {py}')
+            dx, dy = self._dev_xy(px, py)
+            parts.append(f'input tap {dx} {dy}')
             if i < count - 1:
                 if immediate:
                     # Tiny non-uniform gaps: the first few blocks still go
@@ -1263,8 +1426,11 @@ class Bot:
 
     def _game_is_foreground(self):
         try:
+            # Android 10+ uses topResumedActivity / ResumedActivity;
+            # older builds use mResumedActivity.  Match all of them.
             out = self.adb_shell(
-                "dumpsys activity activities | grep -E 'mResumedActivity'", timeout=8)
+                "dumpsys activity activities | grep -E "
+                "'mResumedActivity|topResumedActivity|ResumedActivity' | head -5", timeout=8)
         except BotError:
             return None
         return ('com.nhnent.SKQUEST' in out) or ('SKQUEST' in out)
@@ -1365,6 +1531,9 @@ class Bot:
     def run(self):
         self.logger.info('=' * 70)
         self.logger.info('CQ Pantheon bot starting; log=%s', self.log_file)
+        self.args.adb = resolve_adb(self.args.adb)
+        self.args.serial = resolve_serial(self.args.adb, self.args.serial)
+        self.logger.info('adb=%s serial=%s', self.args.adb, self.args.serial)
         self.logger.info('args: %s', vars(self.args))
         self.check_adb()
         frame = self.capture()
@@ -1477,8 +1646,10 @@ class Bot:
 
 def build_parser():
     p = argparse.ArgumentParser(description='CQ Crazy Pantheon auto-farm bot')
-    p.add_argument('--adb', default=DEFAULT_ADB)
-    p.add_argument('--serial', default=DEFAULT_SERIAL)
+    p.add_argument('--adb', default=None,
+                   help='adb.exe path; autodetected (MuMu / LDPlayer / PATH) when omitted')
+    p.add_argument('--serial', default=None,
+                   help='device serial; autodetected (first online emulator) when omitted')
     p.add_argument('--floor', type=int, default=1,
                    help='current floor (for reward accounting / attach state)')
     p.add_argument('--buffs', default='', help='seed buffs, e.g. block_speed=1,special_crit=1')
