@@ -1966,7 +1966,9 @@ def build_parser():
                         'all click/detection '
                         'intervals are divided by this value')
     p.add_argument('--max-rerolls', type=int, default=12,
-                   help='maximum number of buff rerolls per run')
+                   help='maximum number of buff rerolls per run (reroll cost is '
+                        'cumulative: 1st=1, 2nd=2, 3rd=3 ... 万神殿积分; the GUI '
+                        'takes a points budget instead and converts it to this count)')
     p.add_argument('--rerolls-used', type=int, default=0,
                    help='buff rerolls already used this run (for resuming mid-run)')
     p.add_argument('--jitter', type=int, default=4,

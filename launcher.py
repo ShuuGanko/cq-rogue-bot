@@ -257,19 +257,23 @@ class LauncherApp:
             cursor='hand2', padx=10, pady=6)
         self.refresh_btn.pack(fill='x')
 
-        # ---------------- 红石（万神殿积分）限制：每局最多刷新次数
+        # ---------------- 万神殿积分限制：每局刷新积分预算
+        # 刷新成本累进：第 1 次 1 分、第 2 次 2 分、第 3 次 3 分 …（整局累计）
         opts = tk.Frame(root, bg=BG)
         opts.pack(fill='x', padx=18, pady=(0, 4))
-        tk.Label(opts, text='每局最多刷新 buff：', bg=BG, fg=SOFT,
+        tk.Label(opts, text='每局刷新积分：', bg=BG, fg=SOFT,
                  font=('Microsoft YaHei UI', 10)).pack(side='left')
-        self.reroll_var = tk.StringVar(value='3')
+        self.reroll_var = tk.StringVar(value='6')
         self.reroll_entry = tk.Entry(opts, textvariable=self.reroll_var, width=4,
                                      relief='flat', highlightbackground=BORDER,
                                      highlightthickness=1,
                                      font=('Microsoft YaHei UI', 10), justify='center')
         self.reroll_entry.pack(side='left', padx=(2, 4))
-        tk.Label(opts, text='次（每次刷新花 1 积分；0 = 不刷新）', bg=BG, fg=MUTED,
-                 font=('Microsoft YaHei UI', 9)).pack(side='left')
+        self.reroll_hint = tk.Label(opts, text='= 3 次', bg=BG, fg=INK,
+                                   font=('Microsoft YaHei UI', 9, 'bold'))
+        self.reroll_hint.pack(side='left', padx=(0, 4))
+        tk.Label(opts, text='分（第1次1、第2次2、第3次3…累加；0=不刷新）',
+                 bg=BG, fg=MUTED, font=('Microsoft YaHei UI', 9)).pack(side='left')
 
         # ---------------- footer
         self.foot = tk.Label(root, text='', bg=BG, fg=FAINT, anchor='w',
@@ -357,6 +361,11 @@ class LauncherApp:
         lf = status.get('log_file') or ''
         self.foot.configure(text=('日志：' + (Path(lf).name if lf else 'logs/'))
                             if lf else '日志：logs/')
+        try:
+            self.reroll_hint.configure(
+                text='= %d 次' % self._max_rerolls_for_budget(self._reroll_budget()))
+        except Exception:  # noqa: BLE001
+            pass
 
     def _set_levels(self, buffs: dict, debuffs: dict) -> None:
         try:
@@ -381,13 +390,24 @@ class LauncherApp:
             self.debuff_label.configure(text='debuff：—')
 
     # ------------------------------------------------------------ actions
-    def _max_rerolls(self) -> int:
-        """Max buff rerolls per run (each costs 1 event point / 红石)."""
+    def _reroll_budget(self) -> int:
+        """Event-point (万神殿积分) budget per run for buff rerolls.
+
+        Reroll cost grows: 1st costs 1, 2nd costs 2, 3rd costs 3 ... and the
+        total is cumulative within the run."""
         try:
             n = int(str(self.reroll_var.get()).strip())
         except Exception:  # noqa: BLE001
-            n = 3
-        return max(0, min(99, n))
+            n = 6
+        return max(0, min(9999, n))
+
+    @staticmethod
+    def _max_rerolls_for_budget(budget: int) -> int:
+        """Max rerolls k such that 1+2+...+k = k*(k+1)/2 <= budget."""
+        k = 0
+        while (k + 1) * (k + 2) // 2 <= budget:
+            k += 1
+        return k
 
     def on_run(self) -> None:
         status = _read_status()
@@ -405,7 +425,7 @@ class LauncherApp:
                 f.unlink()
             except OSError:
                 pass
-        max_rr = self._max_rerolls()
+        max_rr = self._max_rerolls_for_budget(self._reroll_budget())
         if getattr(sys, 'frozen', False):
             cmd = [sys.executable, WORKER_FLAG, '--auto-start',
                    '--max-rerolls', str(max_rr)]
