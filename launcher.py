@@ -173,8 +173,8 @@ class LauncherApp:
         self.proc: subprocess.Popen | None = None
         root.title((APP_TITLE + ' ' + APP_VERSION).strip())
         root.configure(bg=BG)
-        root.geometry('560x565')
-        root.minsize(500, 520)
+        root.geometry('560x600')
+        root.minsize(500, 560)
 
         # ---------------- header
         head = tk.Frame(root, bg=BG)
@@ -256,6 +256,20 @@ class LauncherApp:
             highlightthickness=1, font=('Microsoft YaHei UI', 10),
             cursor='hand2', padx=10, pady=6)
         self.refresh_btn.pack(fill='x')
+
+        # ---------------- 红石（万神殿积分）限制：每局最多刷新次数
+        opts = tk.Frame(root, bg=BG)
+        opts.pack(fill='x', padx=18, pady=(0, 4))
+        tk.Label(opts, text='每局最多刷新 buff：', bg=BG, fg=SOFT,
+                 font=('Microsoft YaHei UI', 10)).pack(side='left')
+        self.reroll_var = tk.StringVar(value='3')
+        self.reroll_entry = tk.Entry(opts, textvariable=self.reroll_var, width=4,
+                                     relief='flat', highlightbackground=BORDER,
+                                     highlightthickness=1,
+                                     font=('Microsoft YaHei UI', 10), justify='center')
+        self.reroll_entry.pack(side='left', padx=(2, 4))
+        tk.Label(opts, text='次（每次刷新花 1 积分；0 = 不刷新）', bg=BG, fg=MUTED,
+                 font=('Microsoft YaHei UI', 9)).pack(side='left')
 
         # ---------------- footer
         self.foot = tk.Label(root, text='', bg=BG, fg=FAINT, anchor='w',
@@ -367,6 +381,14 @@ class LauncherApp:
             self.debuff_label.configure(text='debuff：—')
 
     # ------------------------------------------------------------ actions
+    def _max_rerolls(self) -> int:
+        """Max buff rerolls per run (each costs 1 event point / 红石)."""
+        try:
+            n = int(str(self.reroll_var.get()).strip())
+        except Exception:  # noqa: BLE001
+            n = 3
+        return max(0, min(99, n))
+
     def on_run(self) -> None:
         status = _read_status()
         alive = self._worker_alive(status)
@@ -383,10 +405,13 @@ class LauncherApp:
                 f.unlink()
             except OSError:
                 pass
+        max_rr = self._max_rerolls()
         if getattr(sys, 'frozen', False):
-            cmd = [sys.executable, WORKER_FLAG, '--auto-start']
+            cmd = [sys.executable, WORKER_FLAG, '--auto-start',
+                   '--max-rerolls', str(max_rr)]
         else:
-            cmd = [sys.executable, str(Path(__file__).resolve()), WORKER_FLAG, '--auto-start']
+            cmd = [sys.executable, str(Path(__file__).resolve()), WORKER_FLAG,
+                   '--auto-start', '--max-rerolls', str(max_rr)]
         flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
         try:
             self.proc = subprocess.Popen(cmd, cwd=str(BASE), creationflags=flags,

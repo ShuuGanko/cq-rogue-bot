@@ -600,7 +600,25 @@ class Bot:
         }
         tmp = self.status_file.with_suffix('.json.tmp')
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
-        os.replace(tmp, self.status_file)
+        self._replace_status_file(tmp)
+
+    def _replace_status_file(self, tmp):
+        """Atomically swap the tmp file into status.json, tolerating readers.
+
+        The GUI polls status.json every 0.6s; on Windows os.replace() then
+        occasionally raises PermissionError (WinError 5).  Retry briefly and
+        skip the write instead of crashing if the file stays busy.
+        """
+        for attempt in range(30):
+            try:
+                os.replace(tmp, self.status_file)
+                return
+            except PermissionError:
+                time.sleep(0.02 + 0.01 * min(attempt, 10))
+            except OSError as e:
+                self.logger.warning('could not replace status.json: %s', e)
+                return
+        self.logger.warning('status.json stayed busy after retries; skipped this write')
 
     def _describe_levels(self, kind):
         d = self.buffs if kind == 'buff' else self.debuffs
@@ -1055,7 +1073,9 @@ class Bot:
         st['debuffs'] = debuffs
         st['updated_at'] = datetime.now().isoformat(timespec='seconds')
         st['last_message'] = 'buff/debuff refreshed from 状态窗口'
-        self.status_file.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding='utf-8')
+        tmp = self.status_file.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding='utf-8')
+        self._replace_status_file(tmp)
         return buffs, debuffs
 
     # ---------------------------------------------------------------- battles
