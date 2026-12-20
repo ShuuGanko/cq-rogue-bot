@@ -1,0 +1,98 @@
+# 推一个 v 开头的标签（或在网页上手动触发），自动打包 exe 并发到 Release。
+# 打包必须在 Windows 上跑：PyInstaller 不能跨平台编译。
+
+name: 打包发版
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号，例如 v1.0.1（手动触发时用）"
+        required: true
+        default: "v1.0.1"
+
+permissions:
+  contents: write        # 上传 Release 附件需要
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: 确定版本号
+        id: ver
+        shell: pwsh
+        run: |
+          $v = "${{ github.event.inputs.version }}"
+          if (-not $v) { $v = "${{ github.ref_name }}" }
+          if (-not $v) { $v = "v1.0.0" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "版本：$v"
+
+      - name: 自检（导入模块 + 素材完整性）
+        run: |
+          python -X utf8 -c "import sys; sys.path.insert(0,'.'); import bot, detect, buffdata, launcher; from pathlib import Path; t=sorted(Path('templates').glob('*.png')); assert len(t)>=13, 'templates missing: %d' % len(t); print('assets ok: templates=%d' % len(t))"
+
+      - name: 打包
+        run: python -X utf8 build.py --version "${{ steps.ver.outputs.version }}"
+
+      - name: 确认产物
+        shell: pwsh
+        run: |
+          Get-ChildItem release -Recurse | Select-Object Name, Length
+          $zip = Get-ChildItem release -Filter *.zip | Select-Object -First 1
+          if (-not $zip) { throw "没有生成 zip" }
+          if ($zip.Length -lt 5MB) { throw "zip 太小了：$($zip.Length) 字节" }
+          "zip 大小：{0:N1} MB" -f ($zip.Length/1MB)
+
+      - name: 发布到 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.version }}
+          files: release/*.zip
+          name: 克鲁赛德万神殿脚本 ${{ steps.ver.outputs.version }}
+          draft: false
+          prerelease: false
+          generate_release_notes: false
+          body: |
+            ## 克鲁赛德万神殿脚本 ${{ steps.ver.outputs.version }}
+
+            《克鲁赛德战记》「疯狂万神殿」活动自动代刷工具（MuMu / 雷电模拟器）。
+
+            ### 下载
+            见下方 **Assets** 里的 `CQ-Pantheon-Bot-*.zip` —— 解压即用，不需要装 Python。
+
+            ### 怎么用
+            1. 打开 MuMu 或雷电模拟器，启动游戏并登录
+            2. 进入「疯狂万神殿」活动界面（普通/挑战模式都行）
+            3. 双击 `克鲁赛德万神殿脚本.exe`
+            4. 点「运行」开始自动打；「暂停」在当前动作结束后停下
+
+            > Windows 提示「已保护你的电脑」是因为没有数字签名，点「更多信息」→「仍要运行」即可。
+
+            ### 说明
+            - 自动探测 ADB 路径与模拟器设备，分辨率自适应（16:9 最佳）
+            - 自动选人、自动战斗、OCR 识别 buff/debuff 并自动选择与刷新
+            - 非官方工具，仅供学习交流；使用脚本有被游戏检测的风险

@@ -29,7 +29,18 @@ from pathlib import Path
 from PIL import Image
 import numpy as np
 
-HERE = Path(__file__).resolve().parent
+def _app_dir():
+    """Writable app directory: exe folder when frozen, else the script folder."""
+    if getattr(sys, 'frozen', False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+# HERE: writable dir (logs / status.json / PAUSE / STOP live here)
+# RES : bundled resources (templates / *.ps1) — inside the PyInstaller
+#       onefile bundle when frozen.
+HERE = _app_dir()
+RES = Path(getattr(sys, '_MEIPASS', HERE))
 sys.path.insert(0, str(HERE))
 from detect import Detector  # noqa: E402
 import buffdata  # noqa: E402
@@ -219,7 +230,8 @@ class Bot:
         # intervals are divided by N.  Safety timeouts stay in real seconds.
         self.time_scale = 1.0 / max(0.1, float(args.game_speed))
         self.base = HERE
-        self.tdir = self.base / 'templates'
+        self.res = RES
+        self.tdir = self.res / 'templates'
         self.logs_dir = self.base / 'logs'
         self.decisions_dir = self.logs_dir / 'decisions'
         self.error_dir = self.logs_dir / 'errors'
@@ -276,7 +288,7 @@ class Bot:
         self.main_clicked = False
         self.main_click_time = 0.0
         self.rng = random.Random()
-        self.notify_script = self.base / 'notify_win.ps1'
+        self.notify_script = self.res / 'notify_win.ps1'
         self.unknown_notified = False
         self.unknown_foreground_checked = False
         self.unknown_tap_start_checked = False
@@ -626,7 +638,7 @@ class Bot:
         except FileNotFoundError:
             pass
         cmd = ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
-               '-File', str(self.base / 'ocr_win.ps1'), '-OutFile', str(out)] + paths
+               '-File', str(self.res / 'ocr_win.ps1'), '-OutFile', str(out)] + paths
         stdout, stderr, rc = self._run(cmd, timeout=self.args.ocr_timeout)
         self.ocr_calls += 1
         if rc != 0:
@@ -1443,7 +1455,7 @@ class Bot:
         if out.exists():
             out.unlink()
         cmd = ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
-               '-File', str(self.base / 'ocr_win.ps1'), '-OutFile', str(out), str(p)]
+               '-File', str(self.res / 'ocr_win.ps1'), '-OutFile', str(out), str(p)]
         stdout, stderr, rc = self._run(cmd, timeout=self.args.ocr_timeout)
         if rc != 0 or not out.exists():
             raise BotError(f'full-screen OCR failed rc={rc}: {stderr[:300]}')
@@ -1528,6 +1540,41 @@ class Bot:
         self.wait(0.7)
 
     # -------------------------------------------------------------------- run
+    def _restore_from_prev_status(self):
+        """Resume floor / buffs from the previous status.json on re-attach.
+
+        When the bot is restarted in the middle of a run (summary / battle /
+        popup on screen) the floor is not known from the command line unless
+        --floor was passed explicitly.  The last status.json remembers it
+        (plus buffs, debuffs and the reroll counter), so restore those
+        instead of restarting the accounting at floor 1.
+        """
+        if self.args.floor != 1:
+            return                       # explicit --floor wins
+        try:
+            prev = json.loads(self.status_file.read_text(encoding='utf-8-sig'))
+        except Exception:  # noqa: BLE001
+            return
+        try:
+            prev_floor = int(prev.get('floor') or 1)
+        except (TypeError, ValueError):
+            return
+        if prev_floor <= 1:
+            return
+        self.floor = prev_floor
+        if not self.buffs:
+            self.buffs = {k: int(v) for k, v in (prev.get('buffs') or {}).items()
+                          if k in buffdata.BY_ID}
+        if not self.debuffs:
+            self.debuffs = {k: int(v) for k, v in (prev.get('debuffs') or {}).items()
+                            if k in buffdata.BY_ID}
+        if not self.args.rerolls_used:
+            self.rerolls_used = max(0, int(prev.get('rerolls_used') or 0))
+        self.logger.info(
+            'resumed from previous status.json: floor=%s buffs=[%s] debuffs=[%s] rerolls=%s',
+            self.floor, self._describe_levels('buff'),
+            self._describe_levels('debuff'), self.rerolls_used)
+
     def run(self):
         self.logger.info('=' * 70)
         self.logger.info('CQ Pantheon bot starting; log=%s', self.log_file)
@@ -1539,6 +1586,11 @@ class Bot:
         frame = self.capture()
         state, info = self.detector.detect(frame)
         self.logger.info('initial state=%s info=%s', state, info)
+        # Restart mid-run (summary / battle / popup on screen) -> restore the
+        # floor & buffs remembered in the previous status.json.  Must happen
+        # BEFORE _log_state_change, which rewrites status.json.
+        if state in ('summary', 'battle', 'popup'):
+            self._restore_from_prev_status()
         self._log_state_change(state, info)
         if state == 'summary':
             self.summary_clicked = False

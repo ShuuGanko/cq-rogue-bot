@@ -11,3 +11,11 @@ STOP
 
 # local scratch
 _selftest.py
+
+# build artifacts
+build/
+dist/
+release/
+*.spec
+version.txt
+version_info.txt

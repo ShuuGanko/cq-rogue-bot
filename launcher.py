@@ -1,0 +1,470 @@
+# -*- coding: utf-8 -*-
+"""克鲁赛德战记「疯狂万神殿」自动脚本 —— 图形界面启动器。
+
+双击 exe 打开窗口：
+  - 「运行情况」：状态点、层数、硬币、buff/debuff、最近日志
+  - 「运行」：启动脚本；暂停中再点一次 = 继续
+  - 「暂停」：让脚本在当前动作结束后的安全检查点停下
+
+同一个 exe 带 --worker 参数时运行脚本本体（GUI 内部用）。
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import subprocess
+import sys
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import messagebox
+
+# ---------------------------------------------------------------- paths
+def _base_dir() -> Path:
+    if getattr(sys, 'frozen', False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+BASE = _base_dir()
+WORKER_FLAG = '--worker'
+PAUSE_FILE = BASE / 'PAUSE'
+STOP_FILE = BASE / 'STOP'
+STATUS_FILE = BASE / 'status.json'
+LOGS_DIR = BASE / 'logs'
+MUTEX_NAME = 'CQPantheonBot-GUI-v1'
+
+# ---------------------------------------------------------------- colors
+BG = '#f5f8fe'
+CARD = '#ffffff'
+BORDER = '#e3e9f6'
+BLUE = '#3b6ef0'
+BLUE_HOVER = '#5680f5'
+BLUE_DARK = '#2f5fd8'
+INK = '#151c2e'
+SOFT = '#3b4763'
+MUTED = '#8a93a8'
+FAINT = '#aab3c6'
+GREEN = '#2f9e63'
+RED = '#e26058'
+AMBER = '#d98c1f'
+
+APP_TITLE = '克鲁赛德万神殿脚本'
+
+
+def _app_version() -> str:
+    for p in (Path(getattr(sys, '_MEIPASS', BASE)) / 'version.txt', BASE / 'version.txt'):
+        try:
+            t = p.read_text(encoding='utf-8').strip()
+            if t:
+                return t
+        except OSError:
+            continue
+    return ''
+
+
+APP_VERSION = _app_version()
+
+# ---------------------------------------------------------------- single instance
+_MUTEX_HANDLE = None
+
+
+def _acquire_single_instance():
+    """Create the GUI mutex.  Returns False if another window is already open."""
+    global _MUTEX_HANDLE
+    try:
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+        if not handle:
+            return True                     # cannot create -> do not block startup
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(handle)
+            return False
+        _MUTEX_HANDLE = handle              # keep it alive for the process lifetime
+        return True
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _focus_existing_window() -> bool:
+    """Bring the already-open launcher window to the foreground."""
+    try:
+        user32 = ctypes.windll.user32
+        found = []
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        def _cb(hwnd, _lparam):
+            buf = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(hwnd, buf, 256)
+            if buf.value.startswith(APP_TITLE):
+                found.append(hwnd)
+            return True
+
+        user32.EnumWindows(_cb, 0)
+        if found:
+            user32.ShowWindow(found[0], 9)   # SW_RESTORE
+            user32.SetForegroundWindow(found[0])
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+# ---------------------------------------------------------------- helpers
+def _read_status() -> dict:
+    try:
+        return json.loads(STATUS_FILE.read_text(encoding='utf-8-sig'))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _pid_alive(pid) -> bool:
+    """True if the given Windows pid is still running."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return False
+            return code.value == 259              # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _tail_log_lines(n: int = 5) -> list[str]:
+    status = _read_status()
+    path = None
+    lf = status.get('log_file')
+    if lf and Path(lf).is_file():
+        path = Path(lf)
+    if path is None and LOGS_DIR.is_dir():
+        logs = sorted(LOGS_DIR.glob('bot_*.log'), key=lambda p: p.stat().st_mtime)
+        if logs:
+            path = logs[-1]
+    if path is None:
+        return []
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            lines = [ln.rstrip('\n') for ln in f]
+    except OSError:
+        return []
+    # 只显示信息量高的行（STATE/CHOICE/FLOOR/ERROR/WARN 等），
+    # 排除心跳刷屏
+    picked = [ln for ln in lines[-120:] if 'heartbeat:' not in ln]
+    return picked[-n:]
+
+
+# ---------------------------------------------------------------- GUI
+class LauncherApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.proc: subprocess.Popen | None = None
+        root.title((APP_TITLE + ' ' + APP_VERSION).strip())
+        root.configure(bg=BG)
+        root.geometry('560x520')
+        root.minsize(500, 470)
+
+        # ---------------- header
+        head = tk.Frame(root, bg=BG)
+        head.pack(fill='x', padx=18, pady=(14, 6))
+        tk.Label(head, text=APP_TITLE, bg=BG, fg=INK,
+                 font=('Microsoft YaHei UI', 15, 'bold')).pack(side='left')
+        tk.Label(head, text=APP_VERSION, bg=BG, fg=FAINT,
+                 font=('Microsoft YaHei UI', 10)).pack(side='left', padx=(8, 0), pady=(5, 0))
+
+        # ---------------- 运行情况卡片
+        card = tk.Frame(root, bg=CARD, highlightbackground=BORDER,
+                        highlightthickness=1)
+        card.pack(fill='both', expand=True, padx=18, pady=6)
+
+        tk.Label(card, text='运行情况', bg=CARD, fg=MUTED,
+                 font=('Microsoft YaHei UI', 10)).pack(anchor='w', padx=14, pady=(10, 0))
+
+        # 状态行（圆点 + 文本）
+        st_row = tk.Frame(card, bg=CARD)
+        st_row.pack(fill='x', padx=14, pady=(6, 0))
+        self.dot = tk.Canvas(st_row, width=14, height=14, bg=CARD,
+                             highlightthickness=0, bd=0)
+        self.dot.pack(side='left')
+        self.dot_id = self.dot.create_oval(2, 2, 12, 12, fill=FAINT, outline='')
+        self.st_label = tk.Label(st_row, text='未运行', bg=CARD, fg=INK,
+                                 font=('Microsoft YaHei UI', 13, 'bold'))
+        self.st_label.pack(side='left', padx=(6, 0))
+
+        self.stat_label = tk.Label(card, text='', bg=CARD, fg=SOFT,
+                                   font=('Microsoft YaHei UI', 10), anchor='w',
+                                   justify='left')
+        self.stat_label.pack(fill='x', padx=14, pady=(6, 0))
+
+        self.buff_label = tk.Label(card, text='', bg=CARD, fg=SOFT, anchor='w',
+                                   justify='left', wraplength=480,
+                                   font=('Microsoft YaHei UI', 9))
+        self.buff_label.pack(fill='x', padx=14, pady=(2, 0))
+
+        self.debuff_label = tk.Label(card, text='', bg=CARD, fg=SOFT, anchor='w',
+                                     justify='left', wraplength=480,
+                                     font=('Microsoft YaHei UI', 9))
+        self.debuff_label.pack(fill='x', padx=14, pady=(0, 2))
+
+        # 最近日志
+        self.log_box = tk.Text(card, height=7, bg='#fbfcff', fg=MUTED,
+                               font=('Consolas', 9), relief='flat', bd=0,
+                               highlightbackground=BORDER, highlightthickness=1,
+                               state='disabled', wrap='none')
+        self.log_box.pack(fill='both', expand=True, padx=14, pady=(6, 12))
+
+        # ---------------- 按钮行
+        btns = tk.Frame(root, bg=BG)
+        btns.pack(fill='x', padx=18, pady=(4, 6))
+
+        self.run_btn = tk.Button(btns, text='▶  运行', command=self.on_run,
+                                 bg=BLUE, fg='white', activebackground=BLUE_DARK,
+                                 activeforeground='white', relief='flat', bd=0,
+                                 font=('Microsoft YaHei UI', 12, 'bold'),
+                                 cursor='hand2', padx=24, pady=9)
+        self.run_btn.pack(side='left', expand=True, fill='x', padx=(0, 5))
+        self.run_btn.bind('<Enter>', lambda e: self._hover(self.run_btn, BLUE_HOVER))
+        self.run_btn.bind('<Leave>', lambda e: self._hover(self.run_btn, BLUE))
+
+        self.pause_btn = tk.Button(btns, text='⏸  暂停', command=self.on_pause,
+                                   bg=CARD, fg=SOFT, activebackground=BORDER,
+                                   activeforeground=INK, relief='flat', bd=0,
+                                   highlightbackground=BORDER, highlightthickness=1,
+                                   font=('Microsoft YaHei UI', 12, 'bold'),
+                                   cursor='hand2', padx=24, pady=9)
+        self.pause_btn.pack(side='left', expand=True, fill='x', padx=(5, 0))
+
+        # ---------------- footer
+        self.foot = tk.Label(root, text='', bg=BG, fg=FAINT, anchor='w',
+                             font=('Microsoft YaHei UI', 9))
+        self.foot.pack(fill='x', padx=18, pady=(0, 10))
+
+        root.protocol('WM_DELETE_WINDOW', self.on_close)
+        self._last_log_sig = None
+        self._last_state_sig = None
+        self._tick()
+
+    # ------------------------------------------------------------ UI helpers
+    @staticmethod
+    def _hover(btn: tk.Button, color: str) -> None:
+        btn.configure(bg=color)
+
+    def _set_dot(self, color: str) -> None:
+        self.dot.itemconfigure(self.dot_id, fill=color)
+
+    # ------------------------------------------------------------ state
+    def _worker_alive(self, status: dict | None = None) -> bool:
+        """We consider the bot running if our spawned proc is alive, or the
+        pid recorded in status.json (a worker started by a previous GUI)
+        is still alive."""
+        if self.proc is not None and self.proc.poll() is None:
+            return True
+        if status is None:
+            status = _read_status()
+        st = str(status.get('state', ''))
+        if st in ('', 'stopped', 'error', 'fatal'):
+            return False
+        return _pid_alive(status.get('pid'))
+
+    def _refresh(self) -> None:
+        status = _read_status()
+        alive = self._worker_alive(status)
+        paused = PAUSE_FILE.exists()
+
+        # 状态点 + 文本
+        if alive and paused:
+            dot, txt, col = AMBER, '已暂停', AMBER
+        elif alive:
+            dot, txt, col = GREEN, '运行中', INK
+        else:
+            dot, txt, col = FAINT, '未运行', MUTED
+        self._set_dot(dot)
+        self.st_label.configure(text=txt, fg=col)
+
+        # 统计行
+        if status:
+            floor = status.get('floor', '?')
+            tokens = status.get('run_tokens', 0)
+            tot = status.get('total_tokens_all_runs', 0)
+            rr = status.get('rerolls_used', 0)
+            mx = status.get('max_rerolls', 12)
+            self.stat_label.configure(
+                text=f'第 {floor} 层   ·   本局硬币 {tokens}   ·   刷新 {rr}/{mx}   ·   累计 {tot}')
+            self._set_levels(status.get('buffs') or {}, status.get('debuffs') or {})
+        else:
+            self.stat_label.configure(text='尚未运行过（点下方「运行」开始）')
+            self.buff_label.configure(text='')
+            self.debuff_label.configure(text='')
+
+        # 日志尾部
+        lines = _tail_log_lines(5)
+        sig = tuple(lines)
+        if sig != self._last_log_sig:
+            self._last_log_sig = sig
+            self.log_box.configure(state='normal')
+            self.log_box.delete('1.0', 'end')
+            self.log_box.insert('end', '\n'.join(lines) if lines else '（暂无日志）')
+            self.log_box.see('end')
+            self.log_box.configure(state='disabled')
+
+        # 按钮状态
+        if alive and paused:
+            self.run_btn.configure(text='▶  继续')
+        else:
+            self.run_btn.configure(text='▶  运行')
+        if not alive:
+            self.pause_btn.configure(state='disabled', fg=FAINT)
+        else:
+            self.pause_btn.configure(state='normal', fg=SOFT)
+
+        lf = status.get('log_file') or ''
+        self.foot.configure(text=('日志：' + (Path(lf).name if lf else 'logs/'))
+                            if lf else '日志：logs/')
+
+    def _set_levels(self, buffs: dict, debuffs: dict) -> None:
+        try:
+            import buffdata
+        except Exception:  # noqa: BLE001
+            buffdata = None
+        names = []
+        for k, v in buffs.items():
+            nm = buffdata.BY_ID[k]['name'] if (buffdata and k in buffdata.BY_ID) else k
+            names.append(f'{nm} Lv{v}')
+        if names:
+            self.buff_label.configure(text='buff：' + '、'.join(names))
+        else:
+            self.buff_label.configure(text='buff：—')
+        names = []
+        for k, v in debuffs.items():
+            nm = buffdata.BY_ID[k]['name'] if (buffdata and k in buffdata.BY_ID) else k
+            names.append(f'{nm} Lv{v}')
+        if names:
+            self.debuff_label.configure(text='debuff：' + '、'.join(names))
+        else:
+            self.debuff_label.configure(text='debuff：—')
+
+    # ------------------------------------------------------------ actions
+    def on_run(self) -> None:
+        status = _read_status()
+        alive = self._worker_alive(status)
+        if alive:
+            if PAUSE_FILE.exists():
+                try:
+                    PAUSE_FILE.unlink()
+                except OSError:
+                    pass
+            self._refresh()
+            return
+        for f in (PAUSE_FILE, STOP_FILE):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+        if getattr(sys, 'frozen', False):
+            cmd = [sys.executable, WORKER_FLAG, '--auto-start']
+        else:
+            cmd = [sys.executable, str(Path(__file__).resolve()), WORKER_FLAG, '--auto-start']
+        flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        try:
+            self.proc = subprocess.Popen(cmd, cwd=str(BASE), creationflags=flags,
+                                         stdin=subprocess.DEVNULL)
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror(APP_TITLE, f'启动失败：{e}')
+            return
+        self._refresh()
+
+    def on_pause(self) -> None:
+        if not self._worker_alive():
+            return
+        try:
+            PAUSE_FILE.touch()
+        except OSError:
+            pass
+        self._refresh()
+
+    def on_close(self) -> None:
+        if self._worker_alive():
+            ok = messagebox.askokcancel(
+                APP_TITLE,
+                '脚本正在运行，关闭窗口将停止脚本。\n确定退出吗？')
+            if not ok:
+                return
+            try:
+                STOP_FILE.touch()
+            except OSError:
+                pass
+            # 等它自己在安全检查点停下，最多 2 秒；否则强制结束
+            if self.proc is not None:
+                deadline = time.time() + 2.0
+                while time.time() < deadline and self.proc.poll() is None:
+                    try:
+                        self.root.update()
+                    except tk.TclError:
+                        break
+                    time.sleep(0.05)
+                if self.proc.poll() is None:
+                    self.proc.terminate()
+            for f in (PAUSE_FILE, STOP_FILE):
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+        self.root.destroy()
+
+    # ------------------------------------------------------------ loop
+    def _tick(self) -> None:
+        try:
+            self._refresh()
+        except Exception:  # noqa: BLE001
+            pass
+        self.root.after(600, self._tick)
+
+
+# ---------------------------------------------------------------- worker
+def run_worker(argv: list[str]) -> int:
+    """Body of the bot when invoked through the exe (--worker mode)."""
+    rest = [a for a in argv if a != WORKER_FLAG]
+    sys.argv = [sys.argv[0]] + rest
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, 'w', encoding='utf-8')
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, 'w', encoding='utf-8')
+    import bot
+    return bot.main()
+
+
+def main() -> int:
+    if WORKER_FLAG in sys.argv[1:]:
+        return run_worker(sys.argv[1:])
+    if not _acquire_single_instance():
+        # 已经开着窗口了：把它提到前台，本次启动直接退出
+        if not _focus_existing_window():
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showinfo(APP_TITLE, '程序已经在运行了，请切换到已打开的窗口。')
+            root.destroy()
+        return 0
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:  # noqa: BLE001
+        pass
+    root = tk.Tk()
+    LauncherApp(root)
+    root.mainloop()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
