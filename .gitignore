@@ -19,3 +19,6 @@ release/
 *.spec
 version.txt
 version_info.txt
+
+run_out.log
+run_err.log
