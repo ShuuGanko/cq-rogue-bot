@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# bot runtime files
+logs/
+status.json
+PAUSE
+STOP
+
+# local scratch
+_selftest.py
