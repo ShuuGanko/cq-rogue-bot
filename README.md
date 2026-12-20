@@ -19,7 +19,7 @@
 - 分辨率自适应：内部坐标与模板统一按 1280×720 基准处理。设备截图会等比缩放并居中贴到基准帧上（16:9 分辨率正好铺满，其它比例上下/左右补黑边），点击坐标再自动映射回设备真实分辨率——模拟器设任意分辨率都能用。
 - 游戏已经登录，并停留在活动主界面或战斗/选择界面。
 - Windows 自带简体中文 OCR（`powershell.exe` 调用 `Windows.Media.Ocr`）。
-- Python 3.12+（3.13 亦可），依赖见 `requirements.txt`：`pillow`、`numpy`、`opencv-python-headless`。
+- Python 3.12+（3.13 亦可），依赖见 `requirements.txt`：`pillow`、`numpy`。
 - ADB：自动探测（环境变量 `ANDROID_HOME`/`ANDROID_SDK_ROOT`、`PATH`、MuMu 与雷电的常见安装目录），也可用 `--adb` 手动指定。设备未出现在 `adb devices` 时会自动尝试连接 MuMu/雷电常用端口（16384、16416、16448、7555、5555）。
 - Windows 通知：通过 `notify_win.ps1` 弹出任务栏托盘气球通知并播放提示音。
 - 变速齿轮：实际速度由外部变速齿轮决定，脚本只按 `--game-speed` 缩放自己的等待/检测节奏。默认是 1。
@@ -158,7 +158,7 @@ python bot.py --floor 7 `
 
 ## 识别与决策方式
 
-- **界面状态**：OpenCV 模板匹配。模板在 `templates/`，包括主界面、选人界面的 VS 标记、战斗暂停键、buff 确认、结算下一个区域（激活/禁用）、STAGE FAIL、城镇商店、暂停菜单、buff 刷新按钮、 `event_icon.png`、卡关退出确认框的「确定」按钮（`exit_confirm.png`）。
+- **界面状态**：模板匹配（numpy FFT 实现，结果与 OpenCV `TM_CCOEFF_NORMED` 一致，不再依赖 OpenCV）。模板在 `templates/`，包括主界面、选人界面的 VS 标记、战斗暂停键、buff 确认、结算下一个区域（激活/禁用）、STAGE FAIL、城镇商店、暂停菜单、buff 刷新按钮、 `event_icon.png`、卡关退出确认框的「确定」按钮（`exit_confirm.png`）。
 - **英雄选择**：直接坐标点击。
 - **buff/debuff 内容**：Windows OCR 读标题和说明，再用 `buffdata.py` 关键词库分类为 23 种 buff / 12 种 debuff。选择只由 OCR 文本和规则决定。
 - **决策规则**：按 BWIKI 的「美狄亚 / 艾丽丝(信使) / 亚历山大(国王)」队伍建议：

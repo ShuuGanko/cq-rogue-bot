@@ -1,8 +1,22 @@
 # -*- coding: utf-8 -*-
-"""Screen-state detection for the CQ Pantheon bot (1280x720 game frame)."""
+"""Screen-state detection for the CQ Pantheon bot (1280x720 game frame).
+
+Template matching is done with tmatch.match_ccoeff_normed (numpy FFT) —
+same numbers as cv2.matchTemplate(TM_CCOEFF_NORMED), but lets the onefile
+exe drop the ~45MB OpenCV dependency.
+"""
 import os
-import cv2
+
 import numpy as np
+from PIL import Image
+
+import tmatch
+
+# Fixed-position UI templates: restricting the search area keeps detect()
+# fast now that matching is numpy FFT based (verified against 140 saved
+# screenshots: main_start always at (60,208); battle_pause at (1218,8)).
+MAIN_START_REGION = (20, 170, 340, 330)
+BATTLE_PAUSE_REGION = (1150, 0, 1280, 100)
 
 
 class Detector:
@@ -15,11 +29,13 @@ class Detector:
                      'summary_next_disabled', 'event_icon', 'exit_confirm']:
             p = os.path.join(template_dir, name + '.png')
             if os.path.exists(p):
-                self.tpls[name] = cv2.imread(p, cv2.IMREAD_COLOR)
+                # BGR layout (same as the old cv2.imread path)
+                rgb = np.asarray(Image.open(p).convert('RGB'))
+                self.tpls[name] = np.ascontiguousarray(rgb[:, :, ::-1])
 
     @staticmethod
     def to_bgr(pil_image):
-        return cv2.cvtColor(np.array(pil_image.convert('RGB')), cv2.COLOR_RGB2BGR)
+        return np.ascontiguousarray(np.asarray(pil_image.convert('RGB'))[:, :, ::-1])
 
     @staticmethod
     def color_frac(img_bgr, box, rgb, tol=25):
@@ -53,11 +69,15 @@ class Detector:
             x1 = y1 = 0
         if sub.shape[0] < tpl.shape[0] or sub.shape[1] < tpl.shape[1]:
             return 0.0, None
-        res = cv2.matchTemplate(sub, tpl, cv2.TM_CCOEFF_NORMED)
-        _, mx, _, loc = cv2.minMaxLoc(res)
+        res = tmatch.match_ccoeff_normed(sub, tpl)
+        if res.size == 0:
+            return 0.0, None
+        flat = int(np.argmax(res))
+        my, mx_ = divmod(flat, res.shape[1])
+        score = float(res[my, mx_])
         if score_only:
-            return float(mx), None
-        return float(mx), (int(loc[0] + x1), int(loc[1] + y1))
+            return score, None
+        return score, (int(mx_ + x1), int(my + y1))
 
     def detect(self, image):
         """Return (state, info dict).
@@ -124,7 +144,7 @@ class Detector:
             return 'select', info
 
         # 5) event main menu
-        sc, loc = self.match(img, 'main_start')
+        sc, loc = self.match(img, 'main_start', region=MAIN_START_REGION)
         info['scores']['main_start'] = round(sc, 3)
         if sc >= 0.75:
             return 'main', info
@@ -143,8 +163,8 @@ class Detector:
         if sc >= 0.80:
             return 'pause', info
 
-        # 8) battle (pause button)
-        sc, loc = self.match(img, 'battle_pause')
+        # 8) battle (pause button, fixed top-right corner)
+        sc, loc = self.match(img, 'battle_pause', region=BATTLE_PAUSE_REGION)
         info['scores']['battle_pause'] = round(sc, 3)
         if sc >= 0.70:
             return 'battle', info

@@ -3,7 +3,7 @@
 """Auto-farm bot for the Crusaders Quest "Crazy Pantheon" roguelike event.
 
 It drives an LDPlayer Android instance through ADB (screenshots + touch input),
-using OpenCV/template matching for screen-state recognition and Windows OCR +
+using numpy template matching for screen-state recognition and Windows OCR +
 keyword rules for the buff/debuff choices.  It is intentionally conservative:
 when it sees something it does not understand it saves a screenshot and stops
 instead of randomly clicking.
@@ -1163,7 +1163,8 @@ class Bot:
 
     def _find_pause_button(self, frame):
         bgr = self.detector.to_bgr(frame)
-        return self.detector.find_template(bgr, 'battle_pause', thresh=0.70)
+        return self.detector.find_template(
+            bgr, 'battle_pause', region=(1150, 0, 1280, 100), thresh=0.70)
 
     def _abandon_stuck_battle(self, elapsed):
         """Pause -> 退出 -> 确定 when a battle keeps running past the limit."""

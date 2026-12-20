@@ -97,6 +97,8 @@ def build_exe(version_file: Path) -> None:
         "--add-data", "ocr_win.ps1;.",
         "--add-data", "notify_win.ps1;.",
         "--add-data", "version.txt;.",
+        "--exclude-module", "cv2",
+        "--exclude-module", "PIL._avif",
         "--exclude-module", "matplotlib",
         "--exclude-module", "pandas",
         "--exclude-module", "PySide6",
