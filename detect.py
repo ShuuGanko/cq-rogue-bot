@@ -79,6 +79,13 @@ class Detector:
         if cf >= 0.45 and sc >= 0.65:
             return 'popup', info
 
+        # 1b) 勇士复活 confirmation dialog: cyan 确认 button centred on a dimmed
+        #     summary screen (same colour as the buff confirm button).
+        rv = self.color_frac(img, (640, 528, 860, 590), (74, 203, 231), 22)
+        info['colors']['revive_cyan'] = rv
+        if rv >= 0.30:
+            return 'revive', info
+
         # 2) defeat summary ("STAGE FAIL") and clear summary
         sc, _ = self.match(img, 'summary_fail_title', region=(300, 40, 1000, 200),
                            score_only=True)

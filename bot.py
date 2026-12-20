@@ -67,6 +67,17 @@ TOP_BOX = (565, 266, 1150, 375)
 BOT_BOX = (565, 386, 1150, 498)
 START_XY = (1135, 668)
 TAB_ALL_XY = (180, 240)
+# Event main menu: 继续挑战 (resume an unfinished run) sits below 从头开始.
+# Its text is bright white when enabled and dim grey when disabled.
+CONTINUE_BOX = (115, 295, 100, 27)      # text area in the 1280x720 base frame
+CONTINUE_XY = (180, 308)                 # button centre in the 1280x720 base frame
+# STAGE CLEAR summary: a fallen hero shows a glowing cyan wings-cross mark that
+# opens the 勇士复活 dialog (revive for event coins).
+REVIVE_MARK_BOX = (565, 328, 90, 70)     # mark area in the 1280x720 base frame
+REVIVE_MARK_XY = (610, 363)
+# 勇士复活 confirmation dialog: cyan 确认 / orange 取消 buttons.
+REVIVE_CONFIRM_RECT = (640, 530, 220, 55)
+REVIVE_CANCEL_RECT = (400, 530, 170, 55)
 # Clickable regions use (x, y, width, height), with (x, y) the top-left.
 BLOCK_RECT = (1093, 608, 94, 102)
 OPTION_RECTS = ((484, 271, 661, 102), (484, 393, 661, 102))
@@ -265,6 +276,8 @@ class Bot:
         self.args.max_rerolls = max(0, int(self.args.max_rerolls))
         self.rerolls_used = max(0, int(args.rerolls_used))
         self.ignore_select_until = 0.0
+        self.revive_tries = 0
+        self._revive_confirm_streak = 0
         self.action_cooldown_until = 0.0
         self.popup_transition_until = 0.0
         self.last_popup_sig = None
@@ -595,6 +608,8 @@ class Bot:
         return ', '.join(parts) or '(none)'
 
     def _log_state_change(self, state, info):
+        if state != 'revive':
+            self._revive_confirm_streak = 0
         if state != self.last_state:
             now = time.time()
             self.logger.info('STATE %s -> %s  floor=%s  run_tokens=%s  info=%s',
@@ -1170,6 +1185,16 @@ class Bot:
         return 'battle', frame, {'scores': {}, 'colors': {}}
 
     # ---------------------------------------------------------------- summary
+    @staticmethod
+    def _revive_mark_present(frame):
+        """True when the summary shows a fallen hero's cyan revive mark."""
+        arr = np.asarray(frame.convert('RGB')).astype(np.int16)
+        x, y, w, h = REVIVE_MARK_BOX
+        reg = arr[y:y + h, x:x + w]
+        r, g, b = reg[:, :, 0], reg[:, :, 1], reg[:, :, 2]
+        frac = float(((g > 150) & (b > 150) & (g - r > 20)).mean())
+        return frac >= 0.10
+
     def handle_summary(self, frame, info):
         self.summary_retry_at = 0.0
         self.summary_retries = 0
@@ -1178,6 +1203,7 @@ class Bot:
             reward = REWARDS[self.floor - 1] if 1 <= self.floor <= len(REWARDS) else 0
             self.run_tokens += reward
             self.summary_reward_counted = True
+            self.revive_tries = 0
             self.logger.info('FLOOR %s CLEARED: +%s event tokens (run total %s)',
                              self.floor, reward, self.run_tokens)
         if self.summary_clicked:
@@ -1198,6 +1224,16 @@ class Bot:
         if time.time() < self.action_cooldown_until:
             self.wait(0.15)
             return
+        # A fallen hero on the summary screen can be revived for event coins:
+        # click the glowing cyan mark -> 勇士复活 dialog -> confirm -> back here.
+        if self._revive_mark_present(frame) and self.revive_tries < 3:
+            self.revive_tries += 1
+            self.logger.info('fallen hero on floor %s summary; clicking revive mark (%d/3)',
+                             self.floor, self.revive_tries)
+            self._save_frame(frame, self.decisions_dir, f'floor{self.floor}_revive_mark')
+            self.tap(*REVIVE_MARK_XY, wait=self.rng.uniform(0.5, 0.8))
+            self.action_cooldown_until = time.time() + self.scale(1.0)
+            return
         self.logger.info('advancing from floor %s to floor %s', self.floor, self.floor + 1)
         self.tap_rect(NEXT_AREA_RECT)
         self.last_summary_click_time = time.time()
@@ -1209,6 +1245,23 @@ class Bot:
         self.action_cooldown_until = time.time() + self.scale(1.0)
         self._write_status('summary', f'clicked next area; now floor {self.floor}')
         self.wait(0.9)
+
+    def handle_revive(self, frame, info):
+        """勇士复活 confirmation dialog: confirm to revive the fallen hero."""
+        if time.time() < self.action_cooldown_until:
+            self.wait(0.15)
+            return
+        self._revive_confirm_streak += 1
+        if self._revive_confirm_streak > 3:
+            self.logger.warning('revive dialog still present after 3 confirms; clicking 取消')
+            self.tap_rect(REVIVE_CANCEL_RECT)
+        else:
+            self.logger.info('revive dialog: clicking 确认 to revive the fallen hero '
+                             '(costs event coins)')
+            self._save_frame(frame, self.decisions_dir, f'floor{self.floor}_revive_confirm')
+            self.tap_rect(REVIVE_CONFIRM_RECT)
+        self.action_cooldown_until = time.time() + self.scale(1.0)
+        self.wait(self.rng.uniform(0.4, 0.7))
 
     # ------------------------------------------------------ new run / select
     def _start_button_enabled(self, frame):
@@ -1385,6 +1438,17 @@ class Bot:
         self.action_cooldown_until = time.time() + self.scale(1.0)
         self.wait(0.8)
 
+    def _continue_challenge_available(self, frame):
+        """True when the event menu's 继续挑战 button is enabled.
+
+        Enabled = bright white text; disabled = dim grey text (max luminance
+        around 70).  Measured on the 1280x720 base frame.
+        """
+        arr = np.asarray(frame.convert('L'))
+        x, y, w, h = CONTINUE_BOX
+        reg = arr[y:y + h, x:x + w]
+        return float((reg > 120).mean()) >= 0.03
+
     def handle_main(self, frame, info):
         self.event_splash_until = 0.0
         if not self.args.auto_start:
@@ -1401,6 +1465,26 @@ class Bot:
                 self._save_frame(frame, self.error_dir, 'main_stuck')
                 raise BotError('still on the event main screen 10s after clicking 从头开始')
             self.wait(0.25)
+            return
+        if self._continue_challenge_available(frame):
+            # An unfinished run is waiting: continue it instead of restarting.
+            # Restore floor / buffs from the previous status.json so the
+            # accounting matches the resumed run.
+            self._restore_from_prev_status()
+            self.logger.info('unfinished run detected: clicking 继续挑战 at %s', CONTINUE_XY)
+            self.tap(*CONTINUE_XY, wait=self.rng.uniform(0.8, 1.3))
+            self.fail_exit_clicked = False
+            self.post_settlement_window_until = 0.0
+            self.popup_transition_until = 0.0
+            self.need_event_entry = False
+            self.town_clicked = False
+            self.main_clicked = True
+            self.main_click_time = time.time()
+            self.auto_select = False
+            self.select_attempts = 0
+            self.ignore_select_until = time.time() + self.scale(1.0)
+            self.action_cooldown_until = time.time() + self.scale(1.0)
+            self._write_status('battle', 'clicked 继续挑战')
             return
         self.logger.info('starting a new run from the event main menu')
         self.fail_exit_clicked = False
@@ -1631,6 +1715,8 @@ class Bot:
                     continue
                 elif state == 'popup':
                     self.handle_popup(frame, info)
+                elif state == 'revive':
+                    self.handle_revive(frame, info)
                 elif state == 'summary':
                     self.handle_summary(frame, info)
                 elif state == 'select':
