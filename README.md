@@ -42,7 +42,8 @@ Releases 里下载 `CQ-Pantheon-Bot-*.zip`，解压后双击 `克鲁赛德万神
 
 | 版本 | 说明 |
 | --- | --- |
-| **v1.0.7** | **去掉 OpenCV**：模板匹配改用 numpy FFT 重写（得分与 cv2 完全一致）；固定 UI 改小区域搜索提速；exe **73MB → 24MB**，zip 74MB → 24MB（`requirements.txt` 不再需要 opencv-python-headless） |
+| **v1.0.8** | **识别提速**：`select_vs`（选人界面）从全图匹配改成固定小区域搜索（实测位置 (555,70)，区域 (480,10)-(800,250)）；战斗画面 detect **1.13 秒 → 0.25 秒** |
+| v1.0.7 | **去掉 OpenCV**：模板匹配改用 numpy FFT 重写（得分与 cv2 完全一致）；固定 UI 改小区域搜索提速；exe **73MB → 24MB**，zip 74MB → 24MB（`requirements.txt` 不再需要 opencv-python-headless） |
 | v1.0.6 | **黑屏自动唤醒**：unknown 且画面全黑时自动发 `KEYCODE_WAKEUP` + `wm dismiss-keyguard`（游戏不在前台时自动拉到前台）；启动时用 settings 设永不息屏（MuMu 的 `svc power stayon` 会报错）；暂停恢复后重置 unknown 计时（修复暂停后一恢复就超时的 bug）；unknown 超时 60 → 180 秒 |
 | v1.0.5 | 修复 `PermissionError(WinError 5)` 把脚本炸掉（写 `status.json` 加自动重试、失败也不崩）；GUI 新增「**每局最多刷新 buff：N 次**」（默认 3，1 次刷新 = 1 积分，保护升级用的红石） |
 | v1.0.4 | GUI 新增「**[↻] 刷新 buff / debuff**」按钮：从游戏内「状态窗口」OCR 读取当前**实际**的 buff/debuff 并刷新显示（`--sync-status`）；解决从断点恢复后 buff 显示与实际对不上的问题 |

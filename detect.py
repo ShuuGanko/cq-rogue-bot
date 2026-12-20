@@ -17,6 +17,7 @@ import tmatch
 # screenshots: main_start always at (60,208); battle_pause at (1218,8)).
 MAIN_START_REGION = (20, 170, 340, 330)
 BATTLE_PAUSE_REGION = (1150, 0, 1280, 100)
+SELECT_VS_REGION = (480, 10, 800, 250)
 
 
 class Detector:
@@ -138,7 +139,7 @@ class Detector:
             return 'final_clear', info
 
         # 4) character selection
-        sc, loc = self.match(img, 'select_vs')
+        sc, loc = self.match(img, 'select_vs', region=SELECT_VS_REGION)
         info['scores']['select_vs'] = round(sc, 3)
         if sc >= 0.75:
             return 'select', info
