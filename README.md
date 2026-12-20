@@ -38,6 +38,19 @@ Releases 里下载 `CQ-Pantheon-Bot-*.zip`，解压后双击 `克鲁赛德万神
 - 关窗口时脚本还在跑会先确认，确认后停止脚本
 - 不需要装 Python，也不需要命令行
 
+## 更新记录
+
+| 版本 | 说明 |
+| --- | --- |
+| **v1.0.7** | **去掉 OpenCV**：模板匹配改用 numpy FFT 重写（得分与 cv2 完全一致）；固定 UI 改小区域搜索提速；exe **73MB → 24MB**，zip 74MB → 24MB（`requirements.txt` 不再需要 opencv-python-headless） |
+| v1.0.6 | **黑屏自动唤醒**：unknown 且画面全黑时自动发 `KEYCODE_WAKEUP` + `wm dismiss-keyguard`（游戏不在前台时自动拉到前台）；启动时用 settings 设永不息屏（MuMu 的 `svc power stayon` 会报错）；暂停恢复后重置 unknown 计时（修复暂停后一恢复就超时的 bug）；unknown 超时 60 → 180 秒 |
+| v1.0.5 | 修复 `PermissionError(WinError 5)` 把脚本炸掉（写 `status.json` 加自动重试、失败也不崩）；GUI 新增「**每局最多刷新 buff：N 次**」（默认 3，1 次刷新 = 1 积分，保护升级用的红石） |
+| v1.0.4 | GUI 新增「**[↻] 刷新 buff / debuff**」按钮：从游戏内「状态窗口」OCR 读取当前**实际**的 buff/debuff 并刷新显示（`--sync-status`）；解决从断点恢复后 buff 显示与实际对不上的问题 |
+| v1.0.3 | **自动复活**：STAGE CLEAR 结算画面检测阵亡勇士的青色复活标记 → 点它 → 弹出「勇士复活」对话框自动点「确认」（花万神殿积分）；防死循环：每层最多 3 次、确认不掉就点取消 |
+| v1.0.2 | 活动主界面若「**继续挑战**」按钮可用（有一局没打完）就优先点它，不再点「从头开始」重置进度 |
+| v1.0.1 | **断点续跑**：重开脚本时从 `status.json` 恢复楼层 / buff / debuff / 刷新次数（修层数、硬币对不上）；**单窗口互斥锁**（重复双击只把已有窗口提到前台）；修 BOM 编码 json 读取 |
+| v1.0.0 | 首个版本：**MuMu 模拟器适配**（ADB 路径/设备号自动探测）、**任意分辨率自适应**（letterbox 到 1280×720 基准再反向映射点击坐标）、一键 exe（运行 / 暂停 / 运行情况窗口 / 最近日志）、Windows OCR 识别 buff 卡、GitHub Actions 自动打包发版 |
+
 ## 命令行启动（开发 / 高级用法）
 
 在 `cq_rogue` 目录下：
