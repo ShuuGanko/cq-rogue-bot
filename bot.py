@@ -309,6 +309,7 @@ class Bot:
         self._last_wake_try = 0.0
         self._spinner_since = None
         self._tap_start_try_time = 0.0
+        self._victory_confirmed = False
         self.gui_pid = int(getattr(args, 'gui_pid', 0) or 0)
         self.action_cooldown_until = 0.0
         self.popup_transition_until = 0.0
@@ -678,6 +679,8 @@ class Bot:
             self._revive_confirm_streak = 0
         if state != 'spinner':
             self._spinner_since = None
+        if state != 'final_clear':
+            self._victory_confirmed = False
         if state != self.last_state:
             now = time.time()
             self.logger.info('STATE %s -> %s  floor=%s  run_tokens=%s  info=%s',
@@ -1542,6 +1545,20 @@ class Bot:
 
     def handle_fail(self, frame, info, victory=False):
         if not self.fail_exit_clicked:
+            if victory and not self._victory_confirmed:
+                # 'final_clear' can be a mid-fade summary frame (mis-detected
+                # at floors 2/5/16 in past logs -> floor counter got reset to
+                # 1 and everything drifted).  Confirm it is STILL a victory
+                # summary a moment later before resetting the run.
+                self.wait(0.8)
+                f2 = self.capture()
+                st2, _info2 = self.detector.detect(f2)
+                if st2 != 'final_clear':
+                    self.logger.warning(
+                        'final_clear was a transient frame (now %s); ignoring', st2)
+                    return
+                self._victory_confirmed = True
+                frame = f2
             if victory:
                 if not self.summary_reward_counted:
                     reward = REWARDS[self.floor - 1] if 1 <= self.floor <= len(REWARDS) else 0
