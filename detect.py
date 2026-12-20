@@ -1,0 +1,152 @@
+# -*- coding: utf-8 -*-
+"""Screen-state detection for the CQ Pantheon bot (1280x720 game frame)."""
+import os
+import cv2
+import numpy as np
+
+
+class Detector:
+    def __init__(self, template_dir):
+        self.tdir = template_dir
+        self.tpls = {}
+        for name in ['main_start', 'select_vs', 'battle_pause', 'popup_confirm',
+                     'summary_next', 'summary_fail_title', 'town_shop',
+                     'pause_menu', 'pause_continue', 'buff_reroll_btn',
+                     'summary_next_disabled', 'event_icon', 'exit_confirm']:
+            p = os.path.join(template_dir, name + '.png')
+            if os.path.exists(p):
+                self.tpls[name] = cv2.imread(p, cv2.IMREAD_COLOR)
+
+    @staticmethod
+    def to_bgr(pil_image):
+        return cv2.cvtColor(np.array(pil_image.convert('RGB')), cv2.COLOR_RGB2BGR)
+
+    @staticmethod
+    def color_frac(img_bgr, box, rgb, tol=25):
+        x1, y1, x2, y2 = box
+        reg = img_bgr[y1:y2, x1:x2].astype(np.int16)
+        target = np.array(rgb[::-1], dtype=np.int16)  # RGB -> BGR
+        d = np.abs(reg - target).max(axis=2)
+        return float((d <= tol).mean())
+
+    @staticmethod
+    def blue_dom_frac(img_bgr, box, margin=4):
+        """Fraction of pixels where blue is clearly the dominant channel.
+
+        The active "下一个区域" button is lavender/purple, so this stays true
+        even when the whole summary is darkened by the buff-fusion overlay.
+        The inactive button is warm gray (B is not dominant)."""
+        x1, y1, x2, y2 = box
+        reg = img_bgr[y1:y2, x1:x2].astype(np.int16)
+        b, g, r = reg[:, :, 0], reg[:, :, 1], reg[:, :, 2]
+        return float(((b > g + margin) & (b > r + margin)).mean())
+
+    def match(self, img_bgr, name, region=None, score_only=False):
+        tpl = self.tpls.get(name)
+        if tpl is None:
+            return 0.0, None
+        if region:
+            x1, y1, x2, y2 = region
+            sub = img_bgr[y1:y2, x1:x2]
+        else:
+            sub = img_bgr
+            x1 = y1 = 0
+        if sub.shape[0] < tpl.shape[0] or sub.shape[1] < tpl.shape[1]:
+            return 0.0, None
+        res = cv2.matchTemplate(sub, tpl, cv2.TM_CCOEFF_NORMED)
+        _, mx, _, loc = cv2.minMaxLoc(res)
+        if score_only:
+            return float(mx), None
+        return float(mx), (int(loc[0] + x1), int(loc[1] + y1))
+
+    def detect(self, image):
+        """Return (state, info dict).
+
+        image may be a PIL RGB image or a BGR numpy array.
+        States: popup, summary, select, main, battle, unknown.
+        """
+        if not isinstance(image, np.ndarray):
+            img = self.to_bgr(image)
+        else:
+            img = image
+
+        info = {'scores': {}, 'colors': {}}
+        # 1) buff/debuff popup: cyan confirm button (exact-ish color + template)
+        cf = self.color_frac(img, (1020, 545, 1155, 601), (74, 203, 231), 22)
+        sc, _ = self.match(img, 'popup_confirm', region=(980, 520, 1180, 625), score_only=True)
+        info['colors']['confirm_cyan'] = cf
+        info['scores']['popup_confirm'] = round(sc, 3)
+        if cf >= 0.45 and sc >= 0.65:
+            return 'popup', info
+
+        # 2) defeat summary ("STAGE FAIL") and clear summary
+        sc, _ = self.match(img, 'summary_fail_title', region=(300, 40, 1000, 200),
+                           score_only=True)
+        info['scores']['summary_fail'] = round(sc, 3)
+        if sc >= 0.72:
+            return 'fail', info
+
+        # 3) floor-clear summary: active next-area button.  Do not use an
+        # absolute lavender threshold: the buff-fusion overlay darkens the
+        # whole summary screen and made the active button look like the
+        # inactive one.  Blue dominance survives the dimming; the real
+        # disabled button (and the failure screen) is beige/warm.
+        rf = self.color_frac(img, (657, 598, 885, 670), (156, 138, 214), 22)
+        bf = self.blue_dom_frac(img, (657, 598, 885, 670))
+        sc, _ = self.match(img, 'summary_next', region=(620, 570, 920, 690), score_only=True)
+        info['colors']['next_lavender'] = rf
+        info['colors']['next_blue_frac'] = bf
+        info['scores']['summary_next'] = round(sc, 3)
+        if bf >= 0.40 and sc >= 0.65:
+            return 'summary', info
+
+        # 3b) final victory settlement: identical layout, but "下一个区域"
+        # is inactive (the same disabled button seen on the failure summary).
+        # The failure title is matched above, so this catches the win screen
+        # without depending on OCR of the big title.
+        sc_dis, _ = self.match(img, 'summary_next_disabled', region=(620, 570, 920, 690),
+                               score_only=True)
+        info['scores']['summary_next_disabled'] = round(sc_dis, 3)
+        if sc_dis >= 0.80 and bf < 0.15:
+            return 'final_clear', info
+
+        # 4) character selection
+        sc, loc = self.match(img, 'select_vs')
+        info['scores']['select_vs'] = round(sc, 3)
+        if sc >= 0.75:
+            return 'select', info
+
+        # 5) event main menu
+        sc, loc = self.match(img, 'main_start')
+        info['scores']['main_start'] = round(sc, 3)
+        if sc >= 0.75:
+            return 'main', info
+
+        # 6) town screen
+        sc, loc = self.match(img, 'town_shop', region=(0, 540, 250, 720))
+        info['scores']['town_shop'] = round(sc, 3)
+        if sc >= 0.75:
+            return 'town', info
+
+        # 7) in-battle pause menu (used to distinguish a real party wipe
+        #    from a false alarm in the HP-bar detector)
+        sc, _ = self.match(img, 'pause_continue', region=(450, 200, 860, 345),
+                           score_only=True)
+        info['scores']['pause_continue'] = round(sc, 3)
+        if sc >= 0.80:
+            return 'pause', info
+
+        # 8) battle (pause button)
+        sc, loc = self.match(img, 'battle_pause')
+        info['scores']['battle_pause'] = round(sc, 3)
+        if sc >= 0.70:
+            return 'battle', info
+
+        return 'unknown', info
+
+    def find_template(self, img_bgr, name, region=None, thresh=0.78):
+        sc, loc = self.match(img_bgr, name, region=region)
+        if loc is not None and sc >= thresh:
+            tpl = self.tpls[name]
+            return (loc[0] + tpl.shape[1] // 2, loc[1] + tpl.shape[0] // 2, sc)
+        return None
