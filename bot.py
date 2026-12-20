@@ -78,6 +78,9 @@ REVIVE_MARK_XY = (610, 363)
 # 勇士复活 confirmation dialog: cyan 确认 / orange 取消 buttons.
 REVIVE_CONFIRM_RECT = (640, 530, 220, 55)
 REVIVE_CANCEL_RECT = (400, 530, 170, 55)
+# Event main menu 状态窗口 button + the window's close X (1280x720 base frame).
+STATUS_WINDOW_XY = (160, 524)
+STATUS_CLOSE_XY = (1223, 47)
 # Clickable regions use (x, y, width, height), with (x, y) the top-left.
 BLOCK_RECT = (1093, 608, 94, 102)
 OPTION_RECTS = ((484, 271, 661, 102), (484, 393, 661, 102))
@@ -980,6 +983,81 @@ class Bot:
         self.popup_transition_until = time.time() + self.scale(POPUP_TRANSITION_GRACE)
         self._write_status('popup', f'chose {kind} option {chosen + 1}')
 
+    # -------------------------------------------------------- status window sync
+    @staticmethod
+    def _lv_from_text(text):
+        """Parse 'Lv1/3'-style level text (OCR may return 'LV-l•/3')."""
+        s = normalize_text(text or '').lower()
+        if 'lv' not in s and '/3' not in s and '/2' not in s:
+            return None
+        core = s.split('/')[0].replace('lv', '')
+        core = core.replace('l', '1').replace('i', '1').replace('|', '1')
+        m = re.search(r'\d', core)
+        if not m:
+            return None
+        return max(1, min(3, int(m.group(0))))
+
+    @classmethod
+    def _parse_status_window(cls, ocr_result):
+        """Parse the 状态窗口 OCR lines into ({buff_id: lv}, {debuff_id: lv})."""
+        lines = [l for l in ocr_result.get('lines', []) if (l.get('text') or '').strip()]
+        left = [l for l in lines if l.get('x', 0) < 640]     # 忍耐碎片 (buff) column
+        right = [l for l in lines if l.get('x', 0) >= 640]   # 疯狂碎片 (debuff) column
+
+        def parse_side(side, kind):
+            out = {}
+            buf = []
+            for l in sorted(side, key=lambda x: x.get('y', 0)):
+                t = normalize_text(l.get('text', ''))
+                if ('忍耐碎片' in t or '疯狂碎片' in t or '状态窗口' in t
+                        or '状窗口' in t or t == '等级'):
+                    continue
+                buf.append(l)
+                lv = cls._lv_from_text(l.get('text', ''))
+                if lv is not None:
+                    ident, _score, _ranked = buffdata.classify_lines(buf, kind)
+                    if ident:
+                        out[ident] = max(out.get(ident, 0), lv)
+                    buf = []
+            return out
+
+        return parse_side(left, 'buff'), parse_side(right, 'debuff')
+
+    def sync_status_from_game(self):
+        """Read the in-game 状态窗口 and refresh buffs/debuffs in status.json."""
+        self.logger.info('sync-status: reading the in-game 状态窗口 ...')
+        frame = self.capture()
+        state, _info = self.detector.detect(frame)
+        if state != 'main':
+            raise BotError('sync-status needs the event main screen on the emulator '
+                           f'(current state: {state})')
+        self.tap(*STATUS_WINDOW_XY, wait=1.0)
+        self.wait(0.6)
+        frame = self.capture()
+        res = self.ocr_full(frame)
+        buffs, debuffs = self._parse_status_window(res)
+        self.tap(*STATUS_CLOSE_XY, wait=0.5)
+
+        def describe(d):
+            parts = []
+            for k, v in d.items():
+                e = buffdata.BY_ID.get(k)
+                parts.append(f"{e['name'] if e else k} Lv{v}")
+            return ', '.join(parts) or '(none)'
+
+        self.logger.info('sync-status: buffs=[%s] debuffs=[%s]', describe(buffs), describe(debuffs))
+        # read-modify-write status.json, keeping floor etc.
+        try:
+            st = json.loads(self.status_file.read_text(encoding='utf-8-sig'))
+        except Exception:  # noqa: BLE001
+            st = {}
+        st['buffs'] = buffs
+        st['debuffs'] = debuffs
+        st['updated_at'] = datetime.now().isoformat(timespec='seconds')
+        st['last_message'] = 'buff/debuff refreshed from 状态窗口'
+        self.status_file.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding='utf-8')
+        return buffs, debuffs
+
     # ---------------------------------------------------------------- battles
     def _battle_tap_count(self):
         # Preserve the old average of five taps per batch while making the
@@ -1667,6 +1745,9 @@ class Bot:
         self.logger.info('adb=%s serial=%s', self.args.adb, self.args.serial)
         self.logger.info('args: %s', vars(self.args))
         self.check_adb()
+        if getattr(self.args, 'sync_status', False):
+            self.sync_status_from_game()
+            return 0
         frame = self.capture()
         state, info = self.detector.detect(frame)
         self.logger.info('initial state=%s info=%s', state, info)
@@ -1823,6 +1904,9 @@ def build_parser():
     p.add_argument('--no-result', dest='no_result', action='store_true',
                    help='do not print the per-run result line (floor / coins / rerolls) '
                         'to the console')
+    p.add_argument('--sync-status', action='store_true',
+                   help='open the in-game 状态窗口 once, refresh buffs/debuffs in '
+                        'status.json and exit (needs the event main screen on screen)')
     p.add_argument('--ocr-timeout', type=float, default=45.0)
     p.add_argument('--unknown-timeout', type=float, default=60.0)
     return p

@@ -173,8 +173,8 @@ class LauncherApp:
         self.proc: subprocess.Popen | None = None
         root.title((APP_TITLE + ' ' + APP_VERSION).strip())
         root.configure(bg=BG)
-        root.geometry('560x520')
-        root.minsize(500, 470)
+        root.geometry('560x565')
+        root.minsize(500, 520)
 
         # ---------------- header
         head = tk.Frame(root, bg=BG)
@@ -245,6 +245,17 @@ class LauncherApp:
                                    font=('Microsoft YaHei UI', 12, 'bold'),
                                    cursor='hand2', padx=24, pady=9)
         self.pause_btn.pack(side='left', expand=True, fill='x', padx=(5, 0))
+
+        # ---------------- 刷新 buff/debuff（从游戏「状态窗口」读取）
+        refresh_row = tk.Frame(root, bg=BG)
+        refresh_row.pack(fill='x', padx=18, pady=(0, 4))
+        self.refresh_btn = tk.Button(
+            refresh_row, text='↻  刷新 buff / debuff（从游戏「状态窗口」读取）',
+            command=self.on_refresh, bg=CARD, fg=SOFT, activebackground=BORDER,
+            activeforeground=INK, relief='flat', bd=0, highlightbackground=BORDER,
+            highlightthickness=1, font=('Microsoft YaHei UI', 10),
+            cursor='hand2', padx=10, pady=6)
+        self.refresh_btn.pack(fill='x')
 
         # ---------------- footer
         self.foot = tk.Label(root, text='', bg=BG, fg=FAINT, anchor='w',
@@ -394,6 +405,29 @@ class LauncherApp:
             pass
         self._refresh()
 
+    def on_refresh(self) -> None:
+        """Refresh buff/debuff from the in-game 状态窗口 (requires the bot stopped)."""
+        if self._worker_alive():
+            messagebox.showinfo(APP_TITLE,
+                                '脚本正在运行中。\n请先「暂停」或停止脚本，再刷新 buff/debuff。')
+            return
+        sp = getattr(self, '_sync_proc', None)
+        if sp is not None and sp.poll() is None:
+            return
+        if getattr(sys, 'frozen', False):
+            cmd = [sys.executable, WORKER_FLAG, '--sync-status']
+        else:
+            cmd = [sys.executable, str(Path(__file__).resolve()),
+                   WORKER_FLAG, '--sync-status']
+        flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        try:
+            self._sync_proc = subprocess.Popen(cmd, cwd=str(BASE), creationflags=flags,
+                                               stdin=subprocess.DEVNULL)
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror(APP_TITLE, f'启动失败：{e}')
+            return
+        self.refresh_btn.configure(state='disabled')
+
     def on_close(self) -> None:
         if self._worker_alive():
             ok = messagebox.askokcancel(
@@ -425,6 +459,16 @@ class LauncherApp:
 
     # ------------------------------------------------------------ loop
     def _tick(self) -> None:
+        sp = getattr(self, '_sync_proc', None)
+        if sp is not None and sp.poll() is not None:
+            rc = sp.returncode
+            self._sync_proc = None
+            self.refresh_btn.configure(state='normal')
+            if rc:
+                messagebox.showwarning(
+                    APP_TITLE,
+                    '刷新失败：请确认游戏停在「疯狂万神殿」活动主界面'
+                    '（能看到「状态窗口」按钮的画面），然后重试。')
         try:
             self._refresh()
         except Exception:  # noqa: BLE001
