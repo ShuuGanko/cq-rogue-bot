@@ -58,6 +58,21 @@ class Detector:
         b, g, r = reg[:, :, 0], reg[:, :, 1], reg[:, :, 2]
         return float(((b > g + margin) & (b > r + margin)).mean())
 
+    @staticmethod
+    def spinner_present(img_bgr):
+        """Green circular loading spinner (e.g. after tapping 退出 -> 确定).
+
+        The spinner sits in the centre of a dimmed screen: bright green pixels
+        in a ring + a dark box (mean luma < 60).  The green buff-card block is
+        much brighter (~88), so the luma test separates the two.
+        """
+        reg = img_bgr[340:415, 600:700].astype(np.int16)
+        b, g, r = reg[:, :, 0], reg[:, :, 1], reg[:, :, 2]
+        green = ((g > 120) & (g - r > 40) & (g - b > 40)).mean()
+        if green < 0.05:
+            return False
+        return float(reg.mean()) < 60.0
+
     def match(self, img_bgr, name, region=None, score_only=False):
         tpl = self.tpls.get(name)
         if tpl is None:
@@ -105,6 +120,10 @@ class Detector:
         rv = self.color_frac(img, (640, 528, 860, 590), (74, 203, 231), 22)
         info['colors']['revive_cyan'] = rv
         if rv >= 0.30:
+            if self.spinner_present(img):
+                # the 退出确认 dialog (same cyan button position) with a green
+                # loading spinner on top -> loading / stuck, not a revive
+                return 'spinner', info
             return 'revive', info
 
         # 2) defeat summary ("STAGE FAIL") and clear summary

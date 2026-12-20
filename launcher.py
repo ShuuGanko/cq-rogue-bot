@@ -426,12 +426,13 @@ class LauncherApp:
             except OSError:
                 pass
         max_rr = self._max_rerolls_for_budget(self._reroll_budget())
+        gui_pid = str(os.getpid())
         if getattr(sys, 'frozen', False):
             cmd = [sys.executable, WORKER_FLAG, '--auto-start',
-                   '--max-rerolls', str(max_rr)]
+                   '--max-rerolls', str(max_rr), '--gui-pid', gui_pid]
         else:
             cmd = [sys.executable, str(Path(__file__).resolve()), WORKER_FLAG,
-                   '--auto-start', '--max-rerolls', str(max_rr)]
+                   '--auto-start', '--max-rerolls', str(max_rr), '--gui-pid', gui_pid]
         flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
         try:
             self.proc = subprocess.Popen(cmd, cwd=str(BASE), creationflags=flags,
@@ -484,17 +485,26 @@ class LauncherApp:
                 STOP_FILE.touch()
             except OSError:
                 pass
-            # 等它自己在安全检查点停下，最多 2 秒；否则强制结束
-            if self.proc is not None:
-                deadline = time.time() + 2.0
-                while time.time() < deadline and self.proc.poll() is None:
-                    try:
-                        self.root.update()
-                    except tk.TclError:
-                        break
-                    time.sleep(0.05)
-                if self.proc.poll() is None:
+            # 等它在安全检查点自己停下，最多 2 秒；否则强制结束（包括外部启动的 worker）
+            deadline = time.time() + 2.0
+            while time.time() < deadline and self._worker_alive():
+                try:
+                    self.root.update()
+                except tk.TclError:
+                    break
+                time.sleep(0.05)
+            if self._worker_alive():
+                if self.proc is not None and self.proc.poll() is None:
                     self.proc.terminate()
+                pid = _read_status().get('pid')
+                if pid and _pid_alive(pid):
+                    try:
+                        subprocess.run(
+                            ['taskkill', '/F', '/PID', str(pid)],
+                            capture_output=True,
+                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                    except Exception:  # noqa: BLE001
+                        pass
             for f in (PAUSE_FILE, STOP_FILE):
                 try:
                     f.unlink()

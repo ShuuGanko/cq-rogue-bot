@@ -200,6 +200,31 @@ def _adb_list_devices(adb):
     return devs
 
 
+def _pid_alive(pid) -> bool:
+    """True if the given Windows pid is still running."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return False
+            return code.value == 259              # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def resolve_serial(adb, explicit=None):
     """Return a connected device serial, auto-detected when not given."""
     devs = _adb_list_devices(adb)
@@ -282,6 +307,9 @@ class Bot:
         self.revive_tries = 0
         self._revive_confirm_streak = 0
         self._last_wake_try = 0.0
+        self._spinner_since = None
+        self._tap_start_try_time = 0.0
+        self.gui_pid = int(getattr(args, 'gui_pid', 0) or 0)
         self.action_cooldown_until = 0.0
         self.popup_transition_until = 0.0
         self.last_popup_sig = None
@@ -574,6 +602,10 @@ class Bot:
             self.logger.warning('STOP file found; stopping')
             self.running = False
             return False
+        if self.gui_pid and not _pid_alive(self.gui_pid):
+            self.logger.warning('GUI process %s is gone; stopping', self.gui_pid)
+            self.running = False
+            return False
         while self.pause_file.exists() and self.running:
             if self.stop_file.exists():
                 self.running = False
@@ -644,6 +676,8 @@ class Bot:
     def _log_state_change(self, state, info):
         if state != 'revive':
             self._revive_confirm_streak = 0
+        if state != 'spinner':
+            self._spinner_since = None
         if state != self.last_state:
             now = time.time()
             self.logger.info('STATE %s -> %s  floor=%s  run_tokens=%s  info=%s',
@@ -1202,9 +1236,17 @@ class Bot:
 
         # 3) exit dialog -> 确定
         for attempt in range(3):
+            if self.detector.spinner_present(self.detector.to_bgr(frame)):
+                self.logger.info('exit dialog shows a green loading spinner; '
+                                 'waiting for it to settle instead of retrying')
+                break
             self.tap_rect(EXIT_CONFIRM_RECT, wait=0.6)
             frame = self.capture()
             if self._template_score(frame, 'exit_confirm', EXIT_CONFIRM_REGION) < 0.78:
+                break
+            if self.detector.spinner_present(self.detector.to_bgr(frame)):
+                self.logger.info('exit dialog shows a green loading spinner; '
+                                 'waiting for it to settle instead of retrying')
                 break
             self.logger.warning('exit dialog still visible after tapping 确定 (attempt %d)',
                                 attempt + 1)
@@ -1357,6 +1399,52 @@ class Bot:
         self.action_cooldown_until = time.time() + self.scale(1.0)
         self._write_status('summary', f'clicked next area; now floor {self.floor}')
         self.wait(0.9)
+
+    def _force_restart_game(self):
+        """am force-stop the game and launch it again (stuck spinner / deadlock)."""
+        try:
+            self.adb_shell('am force-stop com.nhnent.SKQUEST', timeout=15)
+            self.wait(1.0)
+            self.adb_shell(
+                'monkey -p com.nhnent.SKQUEST -c android.intent.category.LAUNCHER 1',
+                timeout=15)
+        except BotError as e:
+            self.logger.warning('force restart failed: %s', e)
+            return False
+        # let the normal title-screen / event-entry handling kick in again
+        self.post_settlement_window_until = time.time() + 300.0
+        self.event_splash_until = 0.0
+        self.unknown_since = None
+        self.unknown_notified = False
+        self.unknown_foreground_checked = False
+        self.unknown_tap_start_checked = False
+        self._tap_start_try_time = 0.0
+        self.need_event_entry = True
+        self.town_clicked = False
+        self.main_clicked = False
+        self.popup_transition_until = 0.0
+        self.action_cooldown_until = time.time() + self.scale(2.0)
+        self._spinner_since = None
+        self._last_wake_try = 0.0
+        self.logger.warning('game force-restarted after a stuck loading spinner')
+        self._write_status('restarting', 'green spinner stuck -> force restart game')
+        return True
+
+    def handle_spinner(self, frame, info):
+        """Green loading spinner stuck on screen -> force-stop & relaunch the game."""
+        now = time.time()
+        if self._spinner_since is None:
+            self._spinner_since = now
+        if now - self._spinner_since < 2.0:
+            self.wait(0.3)
+            return
+        if now < self.action_cooldown_until:
+            self.wait(0.3)
+            return
+        self.logger.warning('green loading spinner stuck for %.0fs; forcing game restart',
+                            now - self._spinner_since)
+        self._save_frame(frame, self.decisions_dir, f'floor{self.floor}_spinner')
+        self._force_restart_game()
 
     def handle_revive(self, frame, info):
         """勇士复活 confirmation dialog: confirm to revive the fallen hero."""
@@ -1746,9 +1834,10 @@ class Bot:
             else:
                 self.wait(0.3)
             return
-        if (not self.unknown_tap_start_checked
-                and time.time() < self.post_settlement_window_until
-                and elapsed > self.scale(0.7)):
+        if (time.time() < self.post_settlement_window_until
+                and elapsed > self.scale(0.7)
+                and time.time() - self._tap_start_try_time > 5.0):
+            self._tap_start_try_time = time.time()
             self.unknown_tap_start_checked = True
             if self._try_tap_to_start(frame):
                 self.wait(0.3)
@@ -1876,6 +1965,8 @@ class Bot:
                     self.handle_popup(frame, info)
                 elif state == 'revive':
                     self.handle_revive(frame, info)
+                elif state == 'spinner':
+                    self.handle_spinner(frame, info)
                 elif state == 'summary':
                     self.handle_summary(frame, info)
                 elif state == 'select':
@@ -1987,6 +2078,8 @@ def build_parser():
     p.add_argument('--sync-status', action='store_true',
                    help='open the in-game 状态窗口 once, refresh buffs/debuffs in '
                         'status.json and exit (needs the event main screen on screen)')
+    p.add_argument('--gui-pid', type=int, default=0,
+                   help='exit when this GUI process no longer exists (set by the launcher)')
     p.add_argument('--ocr-timeout', type=float, default=45.0)
     p.add_argument('--unknown-timeout', type=float, default=180.0)
     return p
