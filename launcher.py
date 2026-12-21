@@ -280,6 +280,11 @@ def _friendly_line(line: str):
         return f'断点恢复：第 {mm.group(1)} 层' if mm else '断点恢复上次进度'
     if 'black screen' in msg:
         return '画面变黑了 → 自动唤醒屏幕'
+    if 'floor calibrated from the game screen' in msg:
+        mm = re.search(r'screen: (\d+) -> (\d+)', msg)
+        if mm:
+            return f'层数按画面校正：第 {mm.group(1)} 层 → 第 {mm.group(2)} 层'
+        return '层数已按画面校正'
     if 'splash TAP TO START' in msg:
         return 'TAP TO START 过场 → 点一下继续'
     if 'stuck on TAP TO START splash' in msg:

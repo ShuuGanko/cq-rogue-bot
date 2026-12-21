@@ -81,6 +81,9 @@ REVIVE_CANCEL_RECT = (400, 530, 170, 55)
 # Event main menu 状态窗口 button + the window's close X (1280x720 base frame).
 STATUS_WINDOW_XY = (160, 524)
 STATUS_CLOSE_XY = (1223, 47)
+# Battle screen top-right label "疯狂万神殿-N" — N is the real floor number,
+# used to calibrate the bot's own floor counter (works from any floor).
+FLOOR_OCR_BOX = (1050, 0, 1250, 54)
 # Clickable regions use (x, y, width, height), with (x, y) the top-left.
 BLOCK_RECT = (1093, 608, 94, 102)
 OPTION_RECTS = ((484, 271, 661, 102), (484, 393, 661, 102))
@@ -343,6 +346,7 @@ class Bot:
         self.event_splash_last_click = 0.0
         self.pause_notified = False
         self._splash_last_tap = 0.0
+        self._calib_floor_done = None
         self._fatal_notified = False
         self.last_notify_time = 0.0
         self.run_history = []
@@ -1308,6 +1312,11 @@ class Bot:
         self.logger.info(
             'battle start: immediate block burst (%d taps); infinite_blocks=%s',
             BATTLE_START_TAPS, infinite_blocks)
+        # Calibrate the floor from the on-screen 疯狂万神殿-N label once per floor
+        # (after the opening burst so the OCR call doesn't delay the first taps).
+        if self._calib_floor_done != self.floor:
+            self._calibrate_floor(frame)
+            self._calib_floor_done = self.floor
         while self.running:
             if self.stop_file.exists():
                 self.running = False
@@ -1790,6 +1799,58 @@ class Bot:
         if isinstance(data, dict):
             data = [data]
         return data[0] if data else {'text': '', 'lines': []}
+
+    def _read_floor_from_screen(self, frame):
+        """OCR the '疯狂万神殿-N' label (battle screen top-right); return N or None."""
+        try:
+            img = self._crop_for_ocr(frame, FLOOR_OCR_BOX, 4)
+            p = self.tmp_dir / 'floor_label.png'
+            img.save(p)
+            out = self.tmp_dir / 'floor_label_ocr.json'
+            if out.exists():
+                out.unlink()
+            cmd = ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+                   '-File', str(self.res / 'ocr_win.ps1'), '-OutFile', str(out), str(p)]
+            stdout, stderr, rc = self._run(cmd, timeout=self.args.ocr_timeout)
+            self.ocr_calls += 1
+            if rc != 0 or not out.exists():
+                return None
+            data = json.loads(out.read_text(encoding='utf-8'))
+            if isinstance(data, dict):
+                data = [data]
+            text = normalize_text(data[0].get('text', '')) if data else ''
+            m = re.search(r'万神殿[^0-9]{0,4}(\d{1,2})', text)
+            if not m:
+                m = re.search(r'(\d{1,2})\D*$', text)
+            if m:
+                n = int(m.group(1))
+                if 1 <= n <= 20:
+                    return n
+        except Exception as e:  # noqa: BLE001
+            self.logger.warning('floor label OCR failed: %s', e)
+        return None
+
+    def _calibrate_floor(self, frame):
+        """Sync self.floor with the floor number the game itself shows.
+
+        The battle screen top-right (疯狂万神殿-N) is the ground truth.  This
+        keeps the floor / token accounting correct no matter where the bot
+        attaches: mid-run start, pause-resume, or a missed floor transition.
+        """
+        n = self._read_floor_from_screen(frame)
+        if n is None:
+            self.logger.info('floor label OCR: could not read the floor number '
+                             '(keeping counted floor %s)', self.floor)
+            return
+        if n != self.floor:
+            self.logger.warning('floor calibrated from the game screen: %s -> %s '
+                                '(run tokens reset to %s)',
+                                self.floor, n, sum(REWARDS[:max(0, min(n - 1, len(REWARDS)))]))
+            self.floor = n
+            self.run_tokens = sum(REWARDS[:max(0, min(self.floor - 1, len(REWARDS)))])
+            self._write_status('battle', f'floor calibrated to {n}')
+        else:
+            self.logger.info('floor label on screen confirms floor %s', n)
 
     def _try_tap_to_start(self, frame):
         """Click a 'Tap to Start' prompt after a settlement if the game shows one."""
