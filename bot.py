@@ -84,6 +84,18 @@ STATUS_CLOSE_XY = (1223, 47)
 # Battle screen top-right label "疯狂万神殿-N" — N is the real floor number,
 # used to calibrate the bot's own floor counter (works from any floor).
 FLOOR_OCR_BOX = (1050, 0, 1250, 54)
+# Windows OCR misreads the pixel-font digits as look-alike glyphs (seen:
+# "疯狂万神殿-17" -> "疯狂万神殿以7").  Map them back before parsing.
+_OCR_DIGIT_FIX = str.maketrans({
+    '以': '1', 'ｌ': '1', 'l': '1', 'I': '1', '|': '1', '!': '1',
+    'O': '0', 'o': '0', 'D': '0',
+    'З': '3', 'з': '3',
+    'S': '5', 's': '5',
+    'B': '8', 'b': '8',
+    'Z': '2', 'z': '2',
+    'g': '9', 'q': '9',
+    '了': '7', 'T': '7',
+})
 # Clickable regions use (x, y, width, height), with (x, y) the top-left.
 BLOCK_RECT = (1093, 608, 94, 102)
 OPTION_RECTS = ((484, 271, 661, 102), (484, 393, 661, 102))
@@ -1315,8 +1327,8 @@ class Bot:
         # Calibrate the floor from the on-screen 疯狂万神殿-N label once per floor
         # (after the opening burst so the OCR call doesn't delay the first taps).
         if self._calib_floor_done != self.floor:
-            self._calibrate_floor(frame)
-            self._calib_floor_done = self.floor
+            if self._calibrate_floor(frame):
+                self._calib_floor_done = self.floor
         while self.running:
             if self.stop_file.exists():
                 self.running = False
@@ -1337,6 +1349,10 @@ class Bot:
                     self.logger.info('battle finished after %.1fs (%d tap cycles), state=%s',
                                      time.time() - self.battle_started, taps, state)
                     return state, frame, info
+                if self._calib_floor_done != self.floor:
+                    # OCR failed at battle start: retry on later in-battle frames.
+                    if self._calibrate_floor(frame):
+                        self._calib_floor_done = self.floor
                 next_shot = time.time() + self.rng.uniform(
                     self.args.battle_shot_min, self.args.battle_shot_max) * self.time_scale
             if infinite_blocks:
@@ -1366,9 +1382,11 @@ class Bot:
         return frac >= 0.10
 
     def handle_summary(self, frame, info):
-        self.summary_retry_at = 0.0
-        self.summary_retries = 0
         now = time.time()
+        if not self.summary_clicked:
+            # fresh visit of this summary: reset the retry bookkeeping
+            self.summary_retry_at = 0.0
+            self.summary_retries = 0
         if not self.summary_reward_counted:
             reward = REWARDS[self.floor - 1] if 1 <= self.floor <= len(REWARDS) else 0
             self.run_tokens += reward
@@ -1819,9 +1837,9 @@ class Bot:
             if isinstance(data, dict):
                 data = [data]
             text = normalize_text(data[0].get('text', '')) if data else ''
-            m = re.search(r'万神殿[^0-9]{0,4}(\d{1,2})', text)
-            if not m:
-                m = re.search(r'(\d{1,2})\D*$', text)
+            tail = text.split('万神殿', 1)[-1] if '万神殿' in text else text
+            tail = tail.translate(_OCR_DIGIT_FIX)
+            m = re.search(r'(\d{1,2})', tail)
             if m:
                 n = int(m.group(1))
                 if 1 <= n <= 20:
@@ -1841,16 +1859,23 @@ class Bot:
         if n is None:
             self.logger.info('floor label OCR: could not read the floor number '
                              '(keeping counted floor %s)', self.floor)
-            return
-        if n != self.floor:
-            self.logger.warning('floor calibrated from the game screen: %s -> %s '
-                                '(run tokens reset to %s)',
-                                self.floor, n, sum(REWARDS[:max(0, min(n - 1, len(REWARDS)))]))
-            self.floor = n
-            self.run_tokens = sum(REWARDS[:max(0, min(self.floor - 1, len(REWARDS)))])
-            self._write_status('battle', f'floor calibrated to {n}')
-        else:
+            return False
+        if n == self.floor:
             self.logger.info('floor label on screen confirms floor %s', n)
+            return True
+        if n < self.floor:
+            # floor never goes backwards during a run: a lower reading is an
+            # OCR misread (e.g. "17" -> "以7" -> 7) — ignore it.
+            self.logger.warning('floor label OCR read %s but the counted floor is %s; '
+                                'ignoring this reading', n, self.floor)
+            return True
+        self.logger.warning('floor calibrated from the game screen: %s -> %s '
+                            '(run tokens reset to %s)',
+                            self.floor, n, sum(REWARDS[:max(0, min(n - 1, len(REWARDS)))]))
+        self.floor = n
+        self.run_tokens = sum(REWARDS[:max(0, min(self.floor - 1, len(REWARDS)))])
+        self._write_status('battle', f'floor calibrated to {n}')
+        return True
 
     def _try_tap_to_start(self, frame):
         """Click a 'Tap to Start' prompt after a settlement if the game shows one."""
