@@ -342,6 +342,7 @@ class Bot:
         self.event_splash_until = 0.0
         self.event_splash_last_click = 0.0
         self.pause_notified = False
+        self._splash_last_tap = 0.0
         self._fatal_notified = False
         self.last_notify_time = 0.0
         self.run_history = []
@@ -679,6 +680,8 @@ class Bot:
             self._revive_confirm_streak = 0
         if state != 'spinner':
             self._spinner_since = None
+        if state != 'splash':
+            self._splash_last_tap = 0.0
         if state != 'final_clear':
             self._victory_confirmed = False
         if state != self.last_state:
@@ -686,7 +689,8 @@ class Bot:
             self.logger.info('STATE %s -> %s  floor=%s  run_tokens=%s  info=%s',
                              self.last_state, state, self.floor, self.run_tokens,
                              {k: info['scores'].get(k) for k in info['scores'] if k in (
-                                 'popup_confirm', 'summary_next', 'select_vs', 'main_start', 'battle_pause')})
+                                 'popup_confirm', 'summary_next', 'select_vs', 'main_start', 'battle_pause',
+                                 'event_splash')})
             self.last_state = state
             self.state_enter_time = now
             self.unknown_since = None if state != 'unknown' else now
@@ -1449,6 +1453,28 @@ class Bot:
         self._save_frame(frame, self.decisions_dir, f'floor{self.floor}_spinner')
         self._force_restart_game()
 
+    def handle_splash(self, frame, info):
+        """疯狂万神殿 'TAP TO START' intro splash: tap to continue.
+
+        This illustration stays on screen until it is tapped.  The old code
+        only tapped inside a 30s window after the event icon was clicked, so a
+        slow loading PC could leave the bot staring at the splash until the
+        unknown-screen timeout.  Now the screen is recognised by template and
+        tapped every ~1.5s for as long as it stays up (no time window).
+        """
+        now = time.time()
+        if now - self._splash_last_tap > self.scale(1.5):
+            self._splash_last_tap = now
+            x = self.rng.randint(320, 960)
+            y = self.rng.randint(140, 560)
+            self.logger.info('splash TAP TO START: tap (%d,%d) to continue', x, y)
+            self.tap(x, y)
+            self.wait(0.25)
+        if now - self.state_enter_time > 120.0:
+            self._save_frame(frame, self.error_dir, 'splash_stuck')
+            raise BotError('stuck on TAP TO START splash for 120s')
+        self.wait(0.3)
+
     def handle_revive(self, frame, info):
         """勇士复活 confirmation dialog: confirm to revive the fallen hero."""
         if time.time() < self.action_cooldown_until:
@@ -1984,6 +2010,8 @@ class Bot:
                     self.handle_revive(frame, info)
                 elif state == 'spinner':
                     self.handle_spinner(frame, info)
+                elif state == 'splash':
+                    self.handle_splash(frame, info)
                 elif state == 'summary':
                     self.handle_summary(frame, info)
                 elif state == 'select':

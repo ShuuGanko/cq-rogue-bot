@@ -27,7 +27,8 @@ class Detector:
         for name in ['main_start', 'select_vs', 'battle_pause', 'popup_confirm',
                      'summary_next', 'summary_fail_title', 'town_shop',
                      'pause_menu', 'pause_continue', 'buff_reroll_btn',
-                     'summary_next_disabled', 'event_icon', 'exit_confirm']:
+                     'summary_next_disabled', 'event_icon', 'exit_confirm',
+                     'event_splash']:
             p = os.path.join(template_dir, name + '.png')
             if os.path.exists(p):
                 # BGR layout (same as the old cv2.imread path)
@@ -188,6 +189,15 @@ class Detector:
         info['scores']['battle_pause'] = round(sc, 3)
         if sc >= 0.70:
             return 'battle', info
+
+        # 9) 疯狂万神殿 "TAP TO START" intro splash (shown after entering the
+        #    event from town / activity hall).  Fixed full-screen illustration
+        #    with the stylised 疯狂万神殿 title + TAP TO START; tap to continue.
+        sc, _ = self.match(img, 'event_splash', region=(350, 380, 980, 720),
+                           score_only=True)
+        info['scores']['event_splash'] = round(sc, 3)
+        if sc >= 0.75:
+            return 'splash', info
 
         return 'unknown', info
 

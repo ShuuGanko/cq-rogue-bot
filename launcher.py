@@ -34,6 +34,7 @@ PAUSE_FILE = BASE / 'PAUSE'
 STOP_FILE = BASE / 'STOP'
 STATUS_FILE = BASE / 'status.json'
 LOGS_DIR = BASE / 'logs'
+UI_STATE_FILE = BASE / 'ui_state.json'
 MUTEX_NAME = 'CQPantheonBot-GUI-v1'
 
 # ---------------------------------------------------------------- colors
@@ -113,6 +114,26 @@ def _focus_existing_window() -> bool:
 
 
 # ---------------------------------------------------------------- helpers
+def _read_ui_state() -> dict:
+    """Last window position / size (ui_state.json next to the exe)."""
+    try:
+        d = json.loads(UI_STATE_FILE.read_text(encoding='utf-8-sig'))
+        if isinstance(d, dict):
+            return d
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def _write_ui_state(data: dict) -> None:
+    try:
+        tmp = UI_STATE_FILE.with_suffix('.tmp')
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+        os.replace(tmp, UI_STATE_FILE)
+    except OSError:
+        pass
+
+
 def _read_status() -> dict:
     try:
         return json.loads(STATUS_FILE.read_text(encoding='utf-8-sig'))
@@ -259,6 +280,10 @@ def _friendly_line(line: str):
         return f'断点恢复：第 {mm.group(1)} 层' if mm else '断点恢复上次进度'
     if 'black screen' in msg:
         return '画面变黑了 → 自动唤醒屏幕'
+    if 'splash TAP TO START' in msg:
+        return 'TAP TO START 过场 → 点一下继续'
+    if 'stuck on TAP TO START splash' in msg:
+        return '过场画面卡住了（已停止）'
     if 'screen recovered after wake' in msg:
         return '画面恢复'
     if 'spinner stuck' in msg or 'force-restarted' in msg:
@@ -295,8 +320,10 @@ class LauncherApp:
         self.proc: subprocess.Popen | None = None
         root.title((APP_TITLE + ' ' + APP_VERSION).strip())
         root.configure(bg=BG)
-        root.geometry('560x600')
+        self._geom_save_job = None
+        self._restore_geometry(root)
         root.minsize(500, 560)
+        root.bind('<Configure>', self._on_configure)
         png = _icon_png()
         if png:
             try:
@@ -603,7 +630,52 @@ class LauncherApp:
             return
         self.refresh_btn.configure(state='disabled')
 
+    # ------------------------------------------------------------ 窗口位置记忆
+    def _restore_geometry(self, root: tk.Tk) -> None:
+        """Reopen the window where the user left it last time."""
+        st = _read_ui_state()
+        try:
+            w = max(500, int(st.get('w') or 560))
+            h = max(560, int(st.get('h') or 600))
+            x = st.get('x')
+            y = st.get('y')
+            x = int(x) if x is not None else None
+            y = int(y) if y is not None else None
+        except (TypeError, ValueError):
+            w, h, x, y = 560, 600, None, None
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        # 位置必须在可见屏幕内（避免拔掉副屏后窗口跑出屏幕）
+        if (x is not None and y is not None
+                and 0 <= x <= sw - 120 and 0 <= y <= sh - 80):
+            root.geometry(f'{w}x{h}+{x}+{y}')
+        else:
+            root.geometry(f'{w}x{h}')
+
+    def _on_configure(self, event) -> None:
+        if event.widget is not self.root:
+            return
+        if self._geom_save_job is not None:
+            try:
+                self.root.after_cancel(self._geom_save_job)
+            except Exception:  # noqa: BLE001
+                pass
+        self._geom_save_job = self.root.after(500, self._save_geometry)
+
+    def _save_geometry(self) -> None:
+        self._geom_save_job = None
+        try:
+            if self.root.state() == 'iconic':
+                return                       # 最小化时坐标无意义
+            x, y = self.root.winfo_x(), self.root.winfo_y()
+            w, h = self.root.winfo_width(), self.root.winfo_height()
+        except Exception:  # noqa: BLE001
+            return
+        if w < 100 or h < 100:
+            return
+        _write_ui_state({'x': x, 'y': y, 'w': w, 'h': h})
+
     def on_close(self) -> None:
+        self._save_geometry()
         if self._worker_alive():
             ok = messagebox.askokcancel(
                 APP_TITLE,
