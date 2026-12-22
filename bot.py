@@ -363,6 +363,8 @@ class Bot:
         self._calib_floor_done = None
         self._signin_last_tap = 0.0
         self._battle_loading_since = None
+        self._title_last_tap = 0.0
+        self._recover_count = 0
         self._fatal_notified = False
         self.last_notify_time = 0.0
         self.run_history = []
@@ -628,15 +630,18 @@ class Bot:
             self.logger.warning('GUI process %s is gone; stopping', self.gui_pid)
             self.running = False
             return False
+        was_paused = False
         while self.pause_file.exists() and self.running:
+            was_paused = True
             if self.stop_file.exists():
                 self.running = False
                 return False
             self.logger.info('PAUSE file present; waiting...')
             self.wait(1.0)
-        if self.unknown_since is not None:
-            # Do not let unknown-timeout elapse during the pause fire right
-            # after resuming: restart the unknown clock.
+        if was_paused and self.unknown_since is not None:
+            # Do not let unknown-timeout elapse during the pause: restart the
+            # unknown clock once (only when we actually were paused — doing
+            # this on every loop iteration disabled the timeout entirely).
             self.unknown_since = time.time()
         return self.running
 
@@ -704,6 +709,8 @@ class Bot:
             self._splash_last_tap = 0.0
         if state != 'signin':
             self._signin_last_tap = 0.0
+        if state != 'title':
+            self._title_last_tap = 0.0
         if state != 'final_clear':
             self._victory_confirmed = False
         if state != self.last_state:
@@ -712,7 +719,7 @@ class Bot:
                              self.last_state, state, self.floor, self.run_tokens,
                              {k: info['scores'].get(k) for k in info['scores'] if k in (
                                  'popup_confirm', 'summary_next', 'select_vs', 'main_start', 'battle_pause',
-                                 'event_splash', 'signin')})
+                                 'event_splash', 'signin', 'game_title')})
             self.last_state = state
             self.state_enter_time = now
             self.unknown_since = None if state != 'unknown' else now
@@ -1428,6 +1435,7 @@ class Bot:
             self.revive_tries = 0
             self.logger.info('FLOOR %s CLEARED: +%s event tokens (run total %s)',
                              self.floor, reward, self.run_tokens)
+            self._recover_count = 0
         if self.summary_clicked:
             elapsed = now - self.last_summary_click_time
             if self._summary_loading(frame):
@@ -1508,6 +1516,32 @@ class Bot:
         self._write_status('restarting', 'green spinner stuck -> force restart game')
         return True
 
+    def _auto_recover(self, err):
+        """Unattended mode: restart the game and keep going after a fatal error.
+
+        Returns True when the bot should continue running (recovery kicked
+        off); False when recovery is disabled or the attempt limit is hit.
+        The counter resets as soon as real progress is made (a floor is
+        cleared / a new run starts).
+        """
+        if getattr(self.args, 'no_auto_recover', False):
+            return False
+        self._recover_count += 1
+        if self._recover_count > 5:
+            self.logger.error('auto-recover: giving up after %d attempts',
+                              self._recover_count - 1)
+            return False
+        self.logger.warning('auto-recover #%d after: %s (floor %s)',
+                            self._recover_count, err, self.floor)
+        self.notify('克鲁赛德战记脚本：卡住了，正在自动重启',
+                    f'第 {self.floor} 层附近：{str(err)[:120]}。'
+                    f'脚本会重启游戏并继续（第 {self._recover_count}/5 次）。',
+                    seconds=12)
+        self._write_status('recovering',
+                           f'auto-recover #{self._recover_count}: {str(err)[:100]}')
+        self.wait(1.0)
+        return self._force_restart_game()
+
     def handle_spinner(self, frame, info):
         """Green loading spinner stuck on screen -> force-stop & relaunch the game."""
         now = time.time()
@@ -1562,6 +1596,22 @@ class Bot:
             self._save_frame(frame, self.error_dir, 'signin_stuck')
             raise BotError('stuck on the 签到奖励 page for 30s')
         self.wait(0.3)
+
+    def handle_title(self, frame, info):
+        """《克鲁赛德战记》 title screen ("TAP TO START"): tap to continue.
+
+        Shows after the game restarts (manual or auto restart).  Tapping
+        anywhere enters the lobby; the usual town/event flow takes over.
+        """
+        now = time.time()
+        if now - self._title_last_tap > self.scale(2.0):
+            self._title_last_tap = now
+            self.logger.info('game title screen (TAP TO START): tapping to enter')
+            self.tap(640, 570)
+        if now - self.state_enter_time > 60.0:
+            self._save_frame(frame, self.error_dir, 'title_stuck')
+            raise BotError('stuck on the game title screen for 60s')
+        self.wait(0.4)
 
     def handle_revive(self, frame, info):
         """勇士复活 confirmation dialog: confirm to revive the fallen hero."""
@@ -1818,6 +1868,7 @@ class Bot:
             self._write_status('battle', 'clicked 继续挑战')
             return
         self.logger.info('starting a new run from the event main menu')
+        self._recover_count = 0
         self.fail_exit_clicked = False
         self.post_settlement_window_until = 0.0
         self.popup_transition_until = 0.0
@@ -2161,6 +2212,8 @@ class Bot:
                     self.handle_splash(frame, info)
                 elif state == 'signin':
                     self.handle_signin(frame, info)
+                elif state == 'title':
+                    self.handle_title(frame, info)
                 elif state == 'summary':
                     self.handle_summary(frame, info)
                 elif state == 'select':
@@ -2185,15 +2238,17 @@ class Bot:
                     self.wait(0.2)
             except BotError as e:
                 self.logger.error('BOT ERROR: %s', e)
+                try:
+                    self._save_frame(self.capture(), self.error_dir, 'bot_error')
+                except Exception:  # noqa: BLE001
+                    pass
+                if self._auto_recover(e):
+                    continue
                 self._fatal_notified = True
                 self.notify('克鲁赛德战记脚本：无法继续',
                             f'第 {self.floor} 层附近：{str(e)[:160]}。'
                             f'请查看模拟器。{self.log_hint}',
                             seconds=18)
-                try:
-                    self._save_frame(self.capture(), self.error_dir, 'bot_error')
-                except Exception:  # noqa: BLE001
-                    pass
                 self._write_status('error', str(e))
                 return 2
             except KeyboardInterrupt:
@@ -2276,6 +2331,8 @@ def build_parser():
                    help='exit when this GUI process no longer exists (set by the launcher)')
     p.add_argument('--ocr-timeout', type=float, default=45.0)
     p.add_argument('--unknown-timeout', type=float, default=180.0)
+    p.add_argument('--no-auto-recover', action='store_true',
+                   help='do not auto-restart the game and continue after a fatal error')
     return p
 
 

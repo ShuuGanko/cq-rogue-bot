@@ -28,7 +28,7 @@ class Detector:
                      'summary_next', 'summary_fail_title', 'town_shop',
                      'pause_menu', 'pause_continue', 'buff_reroll_btn',
                      'summary_next_disabled', 'event_icon', 'exit_confirm',
-                     'event_splash', 'signin_tab']:
+                     'event_splash', 'signin_tab', 'game_title']:
             p = os.path.join(template_dir, name + '.png')
             if os.path.exists(p):
                 # BGR layout (same as the old cv2.imread path)
@@ -207,6 +207,14 @@ class Detector:
         info['scores']['signin'] = round(sc, 3)
         if sc >= 0.75:
             return 'signin', info
+
+        # 11) 《克鲁赛德战记》 game title screen ("TAP TO START") — shows after
+        #     the game restarts; tap anywhere to enter the lobby.
+        sc, _ = self.match(img, 'game_title', region=(200, 280, 1120, 500),
+                           score_only=True)
+        info['scores']['game_title'] = round(sc, 3)
+        if sc >= 0.75:
+            return 'title', info
 
         return 'unknown', info
 

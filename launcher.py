@@ -253,6 +253,8 @@ def _friendly_line(line: str):
             return '卡在加载转圈…'
         if st == 'signin':
             return '进了「签到奖励」页面 → 点 X 关掉'
+        if st == 'title':
+            return '游戏标题页（TAP TO START）→ 点一下进入'
         return None
     if 'PAUSE file present' in msg:
         return '已暂停（点「继续」可恢复）'
@@ -282,6 +284,10 @@ def _friendly_line(line: str):
         return f'断点恢复：第 {mm.group(1)} 层' if mm else '断点恢复上次进度'
     if 'black screen' in msg:
         return '画面变黑了 → 自动唤醒屏幕'
+    if 'auto-recover #' in msg:
+        return '出错卡住了 → 自动重启游戏并继续'
+    if 'auto-recover: giving up' in msg:
+        return '自动恢复 5 次都失败 → 已停止'
     if 'floor calibrated from the game screen' in msg:
         mm = re.search(r'screen: (\d+) -> (\d+)', msg)
         if mm:
