@@ -251,6 +251,8 @@ def _friendly_line(line: str):
             return '出现「勇士复活」对话框'
         if st == 'spinner':
             return '卡在加载转圈…'
+        if st == 'signin':
+            return '进了「签到奖励」页面 → 点 X 关掉'
         return None
     if 'PAUSE file present' in msg:
         return '已暂停（点「继续」可恢复）'

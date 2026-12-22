@@ -28,7 +28,7 @@ class Detector:
                      'summary_next', 'summary_fail_title', 'town_shop',
                      'pause_menu', 'pause_continue', 'buff_reroll_btn',
                      'summary_next_disabled', 'event_icon', 'exit_confirm',
-                     'event_splash']:
+                     'event_splash', 'signin_tab']:
             p = os.path.join(template_dir, name + '.png')
             if os.path.exists(p):
                 # BGR layout (same as the old cv2.imread path)
@@ -198,6 +198,15 @@ class Detector:
         info['scores']['event_splash'] = round(sc, 3)
         if sc >= 0.75:
             return 'splash', info
+
+        # 10) 签到奖励 (每日签到 / 每日三次) page: an off-path event window
+        #     (both tabs share the left sidebar '签到奖励' calendar tab).
+        #     The bot closes it with its X button and continues.
+        sc, _ = self.match(img, 'signin_tab', region=(0, 0, 400, 250),
+                           score_only=True)
+        info['scores']['signin'] = round(sc, 3)
+        if sc >= 0.75:
+            return 'signin', info
 
         return 'unknown', info
 

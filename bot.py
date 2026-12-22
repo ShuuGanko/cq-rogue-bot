@@ -84,6 +84,8 @@ STATUS_CLOSE_XY = (1223, 47)
 # Battle screen top-right label "疯狂万神殿-N" — N is the real floor number,
 # used to calibrate the bot's own floor counter (works from any floor).
 FLOOR_OCR_BOX = (1050, 0, 1250, 54)
+# 签到奖励 (每日签到 / 每日三次) event page — its X close button (1280x720 base).
+SIGNIN_CLOSE_XY = (1213, 65)
 # Windows OCR misreads the pixel-font digits as look-alike glyphs (seen:
 # "疯狂万神殿-17" -> "疯狂万神殿以7").  Map them back before parsing.
 _OCR_DIGIT_FIX = str.maketrans({
@@ -359,6 +361,7 @@ class Bot:
         self.pause_notified = False
         self._splash_last_tap = 0.0
         self._calib_floor_done = None
+        self._signin_last_tap = 0.0
         self._fatal_notified = False
         self.last_notify_time = 0.0
         self.run_history = []
@@ -698,6 +701,8 @@ class Bot:
             self._spinner_since = None
         if state != 'splash':
             self._splash_last_tap = 0.0
+        if state != 'signin':
+            self._signin_last_tap = 0.0
         if state != 'final_clear':
             self._victory_confirmed = False
         if state != self.last_state:
@@ -706,7 +711,7 @@ class Bot:
                              self.last_state, state, self.floor, self.run_tokens,
                              {k: info['scores'].get(k) for k in info['scores'] if k in (
                                  'popup_confirm', 'summary_next', 'select_vs', 'main_start', 'battle_pause',
-                                 'event_splash')})
+                                 'event_splash', 'signin')})
             self.last_state = state
             self.state_enter_time = now
             self.unknown_since = None if state != 'unknown' else now
@@ -1502,6 +1507,23 @@ class Bot:
             raise BotError('stuck on TAP TO START splash for 120s')
         self.wait(0.3)
 
+    def handle_signin(self, frame, info):
+        """签到奖励 (每日签到 / 每日三次) event page: close it with its X button.
+
+        This page differs from the 疯狂万神殿 main menu, so the normal flow
+        can't proceed; tapping the X (top-right) returns to the previous
+        screen and the usual state machine continues from there.
+        """
+        now = time.time()
+        if now - self._signin_last_tap > self.scale(1.5):
+            self._signin_last_tap = now
+            self.logger.info('签到奖励 page detected; tapping its X to close it')
+            self.tap(*SIGNIN_CLOSE_XY)
+        if now - self.state_enter_time > 30.0:
+            self._save_frame(frame, self.error_dir, 'signin_stuck')
+            raise BotError('stuck on the 签到奖励 page for 30s')
+        self.wait(0.3)
+
     def handle_revive(self, frame, info):
         """勇士复活 confirmation dialog: confirm to revive the fallen hero."""
         if time.time() < self.action_cooldown_until:
@@ -2098,6 +2120,8 @@ class Bot:
                     self.handle_spinner(frame, info)
                 elif state == 'splash':
                     self.handle_splash(frame, info)
+                elif state == 'signin':
+                    self.handle_signin(frame, info)
                 elif state == 'summary':
                     self.handle_summary(frame, info)
                 elif state == 'select':
