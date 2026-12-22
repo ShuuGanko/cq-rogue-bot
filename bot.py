@@ -362,6 +362,7 @@ class Bot:
         self._splash_last_tap = 0.0
         self._calib_floor_done = None
         self._signin_last_tap = 0.0
+        self._battle_loading_since = None
         self._fatal_notified = False
         self.last_notify_time = 0.0
         self.run_history = []
@@ -1358,6 +1359,19 @@ class Bot:
                     # OCR failed at battle start: retry on later in-battle frames.
                     if self._calibrate_floor(frame):
                         self._calib_floor_done = self.floor
+                if self._summary_loading(frame):
+                    # A green loading ring in the centre of the battle screen
+                    # means the game is loading, not stuck: extend the stuck
+                    # timer instead of abandoning the battle (max 90s).
+                    if self._battle_loading_since is None:
+                        self._battle_loading_since = time.time()
+                    if time.time() - self._battle_loading_since < 90.0:
+                        self.battle_started = time.time()
+                        self.logger.info('battle on floor %s shows a loading spinner; '
+                                         'waiting instead of treating it as stuck',
+                                         self.floor)
+                else:
+                    self._battle_loading_since = None
                 next_shot = time.time() + self.rng.uniform(
                     self.args.battle_shot_min, self.args.battle_shot_max) * self.time_scale
             if infinite_blocks:
@@ -1386,6 +1400,21 @@ class Bot:
         frac = float(((g > 150) & (b > 150) & (g - r > 20)).mean())
         return frac >= 0.10
 
+    @staticmethod
+    def _summary_loading(frame):
+        """Green loading ring over the floor-clear summary (next floor loading).
+
+        After 下一个区域 is tapped the game may show a green circular spinner
+        on top of the summary for quite a while on a slow PC.  Measured on
+        the 1280x720 base frame: spinner ~0.11 green pixel fraction in the
+        central box, 0 on a plain summary.
+        """
+        arr = np.asarray(frame.convert('RGB')).astype(np.int16)
+        reg = arr[300:420, 580:720]
+        r, g, b = reg[:, :, 0], reg[:, :, 1], reg[:, :, 2]
+        frac = float(((g > 90) & (g - r > 30) & (g - b > 30)).mean())
+        return frac >= 0.05
+
     def handle_summary(self, frame, info):
         now = time.time()
         if not self.summary_clicked:
@@ -1400,7 +1429,17 @@ class Bot:
             self.logger.info('FLOOR %s CLEARED: +%s event tokens (run total %s)',
                              self.floor, reward, self.run_tokens)
         if self.summary_clicked:
-            if now - self.last_summary_click_time > 12.0:
+            elapsed = now - self.last_summary_click_time
+            if self._summary_loading(frame):
+                # The game is loading the next floor (green ring over the
+                # summary); it can take a while on a slow PC.  Just wait —
+                # no re-tap and no 12s stuck error while it is loading.
+                if elapsed > 120.0:
+                    self._save_frame(frame, self.error_dir, 'summary_stuck')
+                    raise BotError('summary loading spinner stuck for 120s')
+                self.wait(0.3)
+                return
+            if elapsed > 12.0:
                 self._save_frame(frame, self.error_dir, 'summary_stuck')
                 raise BotError('still on the same floor summary 12s after clicking next area')
 
