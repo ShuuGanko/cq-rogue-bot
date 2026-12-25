@@ -361,6 +361,7 @@ class Bot:
         self.pause_notified = False
         self._splash_last_tap = 0.0
         self._calib_floor_done = None
+        self._floor_candidate = None
         self._signin_last_tap = 0.0
         self._battle_loading_since = None
         self._title_last_tap = 0.0
@@ -1973,21 +1974,29 @@ class Bot:
                              '(keeping counted floor %s)', self.floor)
             return False
         if n == self.floor:
+            self._floor_candidate = None
             self.logger.info('floor label on screen confirms floor %s', n)
             return True
-        if n < self.floor:
-            # floor never goes backwards during a run: a lower reading is an
-            # OCR misread (e.g. "17" -> "以7" -> 7) — ignore it.
-            self.logger.warning('floor label OCR read %s but the counted floor is %s; '
-                                'ignoring this reading', n, self.floor)
+        if self._floor_candidate == n:
+            # The same number read on two frames in a row -> trust the screen.
+            # (Handles both a missed/skipped floor and the game rolling back
+            # to an earlier floor after an auto-restart / 继续挑战.)
+            self._floor_candidate = None
+            self.logger.warning('floor calibrated from the game screen: %s -> %s '
+                                '(confirmed on 2 readings; run tokens reset to %s)',
+                                self.floor, n,
+                                sum(REWARDS[:max(0, min(n - 1, len(REWARDS)))]))
+            self.floor = n
+            self.run_tokens = sum(REWARDS[:max(0, min(self.floor - 1, len(REWARDS)))])
+            self._write_status('battle', f'floor calibrated to {n}')
             return True
-        self.logger.warning('floor calibrated from the game screen: %s -> %s '
-                            '(run tokens reset to %s)',
-                            self.floor, n, sum(REWARDS[:max(0, min(n - 1, len(REWARDS)))]))
-        self.floor = n
-        self.run_tokens = sum(REWARDS[:max(0, min(self.floor - 1, len(REWARDS)))])
-        self._write_status('battle', f'floor calibrated to {n}')
-        return True
+        # A single conflicting reading could be an OCR misread (e.g. 17 -> 以7):
+        # remember it and confirm on the next frame before trusting it.
+        self._floor_candidate = n
+        self.logger.warning('floor label OCR read %s but the counted floor is %s; '
+                            're-checking on the next frame before trusting it',
+                            n, self.floor)
+        return False
 
     def _try_tap_to_start(self, frame):
         """Click a 'Tap to Start' prompt after a settlement if the game shows one."""

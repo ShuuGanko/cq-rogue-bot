@@ -296,8 +296,8 @@ def _friendly_line(line: str):
     if 'floor label OCR read' in msg:
         mm = re.search(r'read (\d+) but the counted floor is (\d+)', msg)
         if mm:
-            return f'层数 OCR 误读成 {mm.group(1)}，实际第 {mm.group(2)} 层 → 已忽略'
-        return '层数 OCR 读错，已忽略'
+            return f'层数 OCR 读出 {mm.group(1)}（计数第 {mm.group(2)} 层）→ 下一帧再确认'
+        return '层数 OCR 读数和计数不符 → 下一帧再确认'
     if 'splash TAP TO START' in msg:
         return 'TAP TO START 过场 → 点一下继续'
     if 'stuck on TAP TO START splash' in msg:
